@@ -300,10 +300,9 @@ function describeChecked({ checked, findings }: Report, all: boolean): string {
       ? 'Checked no service, because nothing here can start.'
       : 'Checked no service: no Service selects a pod here, and there is no Deployment, StatefulSet or ReplicaSet. So this is only about drains and rollouts that get stuck.';
   }
-  return `Checked ${listOf(parts)}: ${shorten(
-    checked.map(({ name }) => name),
-    all,
-  )}.`;
+  const isUnique = new Set(checked.map(({ name }) => name)).size === checked.length;
+  const names = checked.map(({ namespace, name }) => (isUnique ? name : `${namespace}/${name}`));
+  return `Checked ${listOf(parts)}: ${shorten(names, all)}.`;
 }
 
 function countKinds(findings: Finding[]): string[] {
