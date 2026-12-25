@@ -78,8 +78,10 @@ export async function applyManifests(
     // The API server lets every pod in until the controller has written the limits into the status of a new quota.
     if (kind === 'ResourceQuota') await driver.untilQuiet();
   }
-  for (const { kind, metadata } of known.values()) {
-    if (!isNamespaced(kind!)) continue;
+  for (const object of known.values()) {
+    const { kind, metadata } = object;
+    // A replay creates only the workloads that belong to its story.
+    if (!isNamespaced(kind!) || (WORKLOAD_KINDS.has(kind!) && !workloadOf(world, object))) continue;
     const path = api.path(kind!, metadata.namespace ?? 'default', metadata.name);
     await api.request('DELETE', path, { propagationPolicy: 'Background' });
   }

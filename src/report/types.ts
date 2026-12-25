@@ -55,6 +55,8 @@ export interface Bounds {
   nodeSize: string | null;
   /** The nodes come from no description of a cluster. */
   inventedNodes: boolean;
+  /** The search began at the moment when these manifests replace the ones that run. */
+  startsWithChange: boolean;
   /** Groups of workloads that cannot influence each other. */
   groups: number;
 }

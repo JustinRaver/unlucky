@@ -4,7 +4,7 @@ import type { NodeSpec, Resources } from '../manifest/types.ts';
 import type { Bounds, Report } from './types.ts';
 import { count } from './words.ts';
 
-type Measured = 'states' | 'transitions' | 'seconds' | 'complete' | 'groups';
+type Measured = 'states' | 'transitions' | 'seconds' | 'complete' | 'groups' | 'startsWithChange';
 
 /** Everything that limits the claim of a report and that is known before the search. */
 export function boundsOf(nodes: NodeSpec[], options: SearchOptions): Omit<Bounds, Measured> {
@@ -50,6 +50,7 @@ export function describeBounds({ bounds, checked }: Pick<Report, 'bounds' | 'che
         ? 'of several sizes'
         : `with ${nodeSize} each`;
   const parts = [
+    ...(bounds.startsWithChange ? ['starting with the change of the manifests'] : []),
     `up to ${count(bounds.budget, 'event')} from {${bounds.events.join(', ')}}`,
     `at most ${count(bounds.failureBudget, 'failure')}`,
     `at most ${count(bounds.parallelDrains, 'drain')} at the same time`,

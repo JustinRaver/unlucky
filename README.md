@@ -63,6 +63,7 @@ kubectl kustomize ./overlay | node unlucky.mjs -
 node unlucky.mjs --from-context                   # nodes and objects of a cluster, read-only
 node unlucky.mjs fix ./k8s                        # also look for the smallest change
 node unlucky.mjs replay ./k8s                     # repeat it on a real control plane
+node unlucky.mjs --before ./old ./new             # can this change be applied to what runs?
 ```
 
 `--help` lists all options. The exit code is 0 when nothing was found, 1 when something was found, 2 for wrong
@@ -72,6 +73,36 @@ input, 3 when the search stopped at its limit, and 4 when a replay went another 
 replicas, other rollout limits, another budget, spread and affinity rules, limits of an autoscaler and the like. Each
 fix is searched together with all workloads that it meets, and with the fixes before it, so all of them together hold.
 Whether your program can run more than once is something that only you know.
+
+A fix is also applied to the manifests that you gave, because old pods can keep the new ones away: when it gets stuck in
+one step, unlucky prints the two steps that work.
+
+## Check a change
+
+Manifests that are fine can still be impossible to roll out. Here one pod per zone becomes one pod per node, with three
+pods instead of two:
+
+```
+$ git show main:shop.yaml | node unlucky.mjs --nodes 4 --zones 2 --before - shop.yaml
+✗ A rollout of Deployment/checkout can stay stuck for ever. The change alone is
+  enough.
+  shop.yaml:1
+
+    start  checkout runs on node-c and node-d
+    1      you apply the new manifests: version 2 of Deployment/checkout with 3
+           replicas instead of 2
+
+  Why
+    A pod of checkout (version 2) cannot be placed: node-a and node-c are
+    refused by the required anti-affinity against the pod of checkout (version
+    1) on node-c; node-b and node-d are refused by the required anti-affinity
+    against the pod of checkout (version 1) on node-d.
+    Deployment/checkout may not delete an old pod before a new one is ready
+    (maxSurge 0, maxUnavailable 1).
+```
+
+With `--before` the search starts from a cluster that runs the old manifests, applies the new ones, and goes on with the
+same budget of events. `fix` and `replay` take the option, too.
 
 ## What it assumes
 
@@ -109,6 +140,25 @@ args: --nodes 5 --baseline unlucky-baseline.json
 ```
 
 A finding is in the baseline when the same thing goes wrong with the same object by the same kinds of events.
+
+A pull request can check its own change against the base branch:
+
+```yaml
+on: pull_request
+jobs:
+  unlucky:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }}
+          path: .base
+      - uses: JustinRaver/unlucky@v1
+        with:
+          paths: k8s
+          before: .base/k8s
+```
 
 ## Cluster file
 

@@ -73,6 +73,34 @@ A pod with `spec.nodeName` ignores cordons and the rules of the scheduler. When 
 lets it wait, where Kubernetes would create and reject it again and again. A paused Deployment counts as one that ran
 before somebody paused it.
 
+## A change of the manifests
+
+With `--before` a cluster runs the old manifests, in every state in which it can have come to rest, also with pods that
+wait for a node. Then the new manifests replace the old ones. That is one moment and no event, so the budget of events is
+the same as without a change, and the search goes on from there.
+
+- **Pod template.** Another template makes a new version, and the pods that run keep the old requests, rules,
+  tolerations, labels and priority until they are replaced. The texts of the templates are compared, so a new image or
+  another variable counts as well, and so does another way to write the same thing. With `OnDelete` or `paused` no
+  rollout starts. A ReplicaSet and a DaemonSet with `maxSurge` keep the old template, with a note.
+- **Replicas.** The number in the new manifest counts, also when an autoscaler had set another one. Without the field the
+  number stays as it is, unless the old manifest had it: then `kubectl apply` removes it, and the default is 1
+  ([source](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling)).
+- **Strategy, budgets, services, quotas and autoscalers** count in their new form from this moment on.
+- **An object that only the new manifests have** appears. A Service that has no ready pods before the change and right
+  after it is not checked, because nothing took it down; a note says so.
+- **An object that only the old manifests have** goes away together with its pods, as with `helm upgrade` or
+  `kubectl apply --prune`, and a note says so: a plain `kubectl apply` keeps it. A new name is a new object, not a
+  rollout. As long as a pod of a deleted workload exists, a budget that counts replicas allows nothing.
+- **What the API server refuses is an error**: another `selector`, `serviceName`, `volumeClaimTemplates` or
+  `podManagementPolicy`, any change of a Pod, and another value of a PriorityClass.
+- When the defaults of a LimitRange change, but not the template, a note says that the model gives the new ones to all
+  pods; in Kubernetes the pods that run keep the old ones.
+
+`unlucky fix` applies each fix in this way to the manifests that you gave, without any other event. When that gets stuck
+or takes a service down, it tries the template first and the number of replicas after the rollout, and prints
+these two steps.
+
 ## What "no way found" means
 
 - An outage is a state in which a service has fewer ready pods than the minimum (1, or `--min`).
@@ -131,6 +159,10 @@ unlucky prints a note for each field in your manifests that it does not know. By
 `node conformance/run.ts` makes random clusters, workloads and events from a seed, runs them on the real API
 server, controller manager and scheduler through [kwok](https://kwok.sigs.k8s.io), waits after every event until
 the control plane is idle, and checks that the real state is one of those that the model allows.
+
+About a quarter of the cases begin with a change of their manifests, in one step: other requests, anti-affinity, spread,
+node selector or tolerations in the pod template, another number of replicas, another strategy or another budget. All
+later events follow on top of it. Objects that come or go with a change are not in these random cases; unit tests cover them.
 
 ### Known differences
 

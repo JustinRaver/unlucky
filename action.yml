@@ -7,6 +7,9 @@ inputs:
   paths:
     description: Files or folders with manifests, separated by spaces
     default: .
+  before:
+    description: The same files or folders as they are now, for example from the base branch; then the change is checked
+    default: ''
   args:
     description: More arguments, for example "--nodes 5 --baseline unlucky.json"
     default: ''
@@ -17,11 +20,14 @@ runs:
       shell: bash
       env:
         PATHS: ${{ inputs.paths }}
+        BEFORE: ${{ inputs.before }}
         ARGS: ${{ inputs.args }}
       run: |
         version=$(node -p 'require(process.env.GITHUB_ACTION_PATH + "/package.json").version')
         curl --fail --silent --show-error --location --output "$RUNNER_TEMP/unlucky.mjs" \
           "https://github.com/JustinRaver/unlucky/releases/download/v$version/unlucky.mjs"
-        # Both inputs are lists of words; a * in them stays as it is.
+        # The inputs are lists of words; a * in them stays as it is.
         set -f
-        node "$RUNNER_TEMP/unlucky.mjs" $PATHS $ARGS --format github
+        before=()
+        for path in $BEFORE; do before+=(--before "$path"); done
+        node "$RUNNER_TEMP/unlucky.mjs" $PATHS "${before[@]}" $ARGS --format github

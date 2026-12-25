@@ -48,7 +48,8 @@ An effect is a service whose number of ready pods changes: `service`, `before`, 
 `wantedAfter`.
 
 Kinds of steps that are events: `rollout`, `bad-rollout`, `drain`, `node-failure`, `zone-failure`, `crash`,
-`scale-down`, `scale-up`. The other steps are `revert`, `sync-deployment`, `delete-pods`, `create-pods`, `sync-stateful-set`, `sync-daemon-set`, `schedule`, `preempt`, `sync-budget`, `pod-started`, `pod-ready`, `pod-available`, `pod-gone`, `evict`, `drain-done`, `node-detected`, `taint-eviction`, `node-back` and `autoscaler-restores`.
+`scale-down`, `scale-up`. A check with `--before` begins with the
+step `apply`, which is no event: the new manifests replace the old ones. The other steps are `revert`, `sync-deployment`, `delete-pods`, `create-pods`, `sync-stateful-set`, `sync-daemon-set`, `schedule`, `preempt`, `sync-budget`, `pod-started`, `pod-ready`, `pod-available`, `pod-gone`, `evict`, `drain-done`, `node-detected`, `taint-eviction`, `node-back` and `autoscaler-restores`.
 
 ## A fix
 
@@ -71,5 +72,5 @@ Kinds of steps that are events: `rollout`, `bad-rollout`, `drain`, `node-failure
 `states` and `transitions` that the search visited, `seconds`, `complete`, and every option with an influence:
 `maxStates`, `maxSeconds`, `budget`, `failureBudget`, `events`, `parallelDrains`, `races`, `nodesReturn`,
 `drainedNodes` (`return`, `stay` or `leave`), `placement` (`likely-first`, `likely` or `any`), `nodes`, `zones`,
-`nodeSize`, `inventedNodes`, and `groups` (workloads that cannot influence each other are searched alone). The minimum of
+`nodeSize`, `inventedNodes`, `startsWithChange` (with `--before`), and `groups` (workloads that cannot influence each other are searched alone). The minimum of
 ready pods is in `checked[]`.

@@ -7,6 +7,7 @@ import type { FieldNote, Manifests, Workload } from '../manifest/types.ts';
  */
 export function applyOver(old: Manifests, manifests: Manifests): Manifests {
   const notes: FieldNote[] = [];
+  requireSamePriorities(old, manifests);
   const known = new Map(old.workloads.map((workload) => [idOf(workload), workload]));
   const workloads = manifests.workloads.flatMap((workload) => {
     const running = known.get(idOf(workload));
@@ -27,6 +28,17 @@ export function applyOver(old: Manifests, manifests: Manifests): Manifests {
     notes: [...manifests.notes, ...notes],
     before: old,
   };
+}
+
+/** https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/scheduling/validation/validation.go ValidatePriorityClassUpdate */
+function requireSamePriorities(old: Manifests, manifests: Manifests): void {
+  for (const { name, value, preemptionPolicy } of manifests.priorityClasses) {
+    const running = old.priorityClasses.find((other) => other.name === name);
+    if (!running || (running.value === value && running.preemptionPolicy === preemptionPolicy)) continue;
+    throw new InputError(
+      `PriorityClass/${name}: the API server refuses to change value and preemptionPolicy; give the new one another name`,
+    );
+  }
 }
 
 function replace(running: Workload, workload: Workload, notes: FieldNote[]): Workload {

@@ -69,6 +69,7 @@ export function check(
       seconds: (now() - begin) / 1000,
       complete: outcome.unfinished.length === 0,
       groups: outcome.groups,
+      startsWithChange: manifests.before !== undefined,
     },
     unfinished: outcome.unfinished,
     notes: [
