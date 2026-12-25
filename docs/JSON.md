@@ -20,20 +20,20 @@ meaning; new fields can appear at any time. The types are in
 
 ## A finding
 
-| Field               | Meaning                                                                                              |
-| ------------------- | ---------------------------------------------------------------------------------------------------- |
-| `kind`              | `outage`, `stuck-drain`, `stuck-rollout`, `stuck-workload` or `cannot-start`                         |
-| `object`            | `kind`, `namespace`, `name`, and the `source` file and `line` where it is defined                    |
-| `title`             | the object as `Kind/name`, or `Kind/namespace/name` when several namespaces have the name            |
-| `ready`, `minReady` | for an outage: ready pods at the end, and the minimum that was asked for                             |
-| `node`              | for a stuck drain: the node                                                                          |
-| `events`            | number of events on the way; the other steps follow by themselves                                    |
-| `onePod`            | the workload has one pod only, so one event is enough whatever the manifests say                     |
-| `unlikely`          | `null`, or why the way needs a placement that the scheduler avoids; such a finding does not count    |
-| `known`             | the baseline has the same finding; it does not count                                                 |
-| `trace`             | the way                                                                                              |
-| `likely`            | the shortest way on which the scheduler always takes a node that it likes best, if it is another one |
-| `why[]`             | sentences that explain why the end is what it is                                                     |
+| Field               | Meaning                                                                                                                |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `kind`              | `outage`, `stuck-drain`, `stuck-rollout`, `stuck-workload` or `cannot-start`                                           |
+| `object`            | `kind`, `namespace`, `name`, and the `source` file and `line` where it is defined                                      |
+| `title`             | the object as `Kind/name`, or `Kind/namespace/name` when several namespaces have the name                              |
+| `ready`, `minReady` | for an outage: ready pods at the end, and the minimum that was asked for                                               |
+| `node`              | for a stuck drain: the node                                                                                            |
+| `events`            | number of events on the way; the other steps follow by themselves                                                      |
+| `onePod`            | the workload has one pod only, so one event is enough whatever the manifests say                                       |
+| `unlikely`          | `null`, or why the way needs a placement that the scheduler avoids; such a finding does not count                      |
+| `known`             | the baseline has the same finding; it does not count                                                                   |
+| `trace`             | the way                                                                                                                |
+| `likely`            | the shortest way on which the scheduler always takes a node that it likes best, if it is another one                   |
+| `why[]`             | sentences that explain why the end is what it is; each one stands there once, with the number of pods that it is about |
 
 `trace` and `likely` have these fields:
 

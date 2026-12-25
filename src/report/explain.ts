@@ -22,6 +22,14 @@ const REFUSALS: Record<Refusal, string> = {
   [Refusal.Gone]: 'is gone',
 };
 
+/** Pods that wait for a node with the same answer from every node. */
+interface WaitingPods {
+  pod: number;
+  name: string;
+  answer: string;
+  amount: number;
+}
+
 /** Says what blocks what in a state. */
 export class Explainer {
   readonly #stepper: Stepper;
@@ -162,7 +170,8 @@ export class Explainer {
   /** For pods without a node: what every node says. After `steps` this is only a moment, so they give the time. */
   whyPodsWait(state: State, isMeant: (kind: number) => boolean, steps?: TraceStep[]): string[] {
     const { world, codec, scheduler } = this.#stepper;
-    const reasons: string[] = [];
+    // Pods that differ in something that the reader does not see share one sentence.
+    const groups = new Map<string, WaitingPods>();
     this.#eachGroup(state, (pod, amount) => {
       const kind = codec.kind(pod);
       if (codec.phase(pod) !== Phase.Unscheduled || !isMeant(kind)) return;
@@ -182,30 +191,36 @@ export class Explainer {
         if (nodes.length === world.nodes.length && nodes.length > 1) return ofEveryNode(text);
         return `${shortList(nodes)} ${nodes.length === 1 ? text : plural(text)}`;
       });
-      const who =
-        amount === 1
-          ? this.#narrator.podName(state, pod)
-          : `${count(amount, 'pod')} of ${this.#ownerOf(pod)}`;
-      reasons.push(
-        steps
-          ? `${this.#newPod(pod, amount, steps)} for a node: ${parts.join('; ')}.`
-          : `${capitalize(who)} cannot be placed: ${parts.join('; ')}.`,
-      );
+      const answer = parts.join('; ');
+      const name = steps ? this.#ownerOf(pod) : this.#narrator.podName(state, pod);
+      const key = `${name}: ${answer}`;
+      groups.set(key, { pod, name, answer, amount: amount + (groups.get(key)?.amount ?? 0) });
     });
-    return reasons;
+    const all = [...groups.values()];
+    return all.map(({ pod, name, answer, amount }) => {
+      if (steps) {
+        const others = all.filter((group) => group.name === name && group.answer !== answer);
+        const total = others.reduce((sum, group) => sum + group.amount, amount);
+        return `${this.#newPods(pod, amount, total, steps)} for a node: ${answer}.`;
+      }
+      const who = amount === 1 ? name : name.replace(/^a pod/, count(amount, 'pod'));
+      return `${capitalize(who)} cannot be placed: ${answer}.`;
+    });
   }
 
   /** Such as "After step 2 the pod of web that replaces the evicted one still waits". */
-  #newPod(pod: number, amount: number, steps: TraceStep[]): string {
+  #newPods(pod: number, amount: number, total: number, steps: TraceStep[]): string {
     const isOwn = (other: number) => this.#stepper.workloadOf(other) === this.#stepper.workloadOf(pod);
     const events = steps.filter(({ step }) => isNumbered(step)).length;
     const evicted = steps.filter(({ step, subject }) => step === Step.Evict && isOwn(subject)).length;
     const deployed = steps.some(({ step }) => step === Step.Rollout || step === Step.Apply);
     const when = events === 0 ? 'At the start' : `After step ${events}`;
     const owner = this.#ownerOf(pod);
-    if (amount > 1) return `${when} ${count(amount, 'new pod')} of ${owner} still wait`;
+    const verb = amount === 1 ? 'waits' : 'wait';
+    if (amount < total) return `${when}, ${amount} of the ${total} new pods of ${owner} still ${verb}`;
+    if (amount > 1) return `${when} the ${amount} new pods of ${owner} still wait`;
     const reason = evicted === 1 && !deployed ? ' that replaces the evicted one' : '';
-    return `${when} the ${reason ? '' : 'new '}pod of ${owner}${reason} still waits`;
+    return `${when} the ${reason ? '' : 'new '}pod of ${owner}${reason} still ${verb}`;
   }
 
   /** The pod that keeps others out of the topology domain of the node; one that stays comes before one that goes. */
