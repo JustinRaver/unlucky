@@ -199,7 +199,7 @@ export class Runner {
     const { search, result } = this.#search(group, likelyOnly, allowance);
     if (result.cannotStart) {
       const { stepper, state } = result.cannotStart;
-      const workload = stepper.world.workloads[firstWaiting(stepper, state)]!.spec;
+      const workload = blamed(result.cannotStart);
       this.#outcome.blocked.push({ workload, stepper, state });
       return without(group, workload);
     }
@@ -248,6 +248,39 @@ export class Runner {
     const { found, blocked, unfinished } = this.#outcome;
     return blocked.length > 0 || unfinished.length > 0 || found.some(({ ways }) => ways.length > 0);
   }
+}
+
+function blamed({ stepper, state }: { stepper: Stepper; state: State }): Workload {
+  return stepper.world.workloads[firstWaiting(stepper, state)]!.spec;
+}
+
+/** The workloads that a run would leave out, without the searches. */
+export function listBlocked(
+  manifests: Manifests,
+  nodes: NodeSpec[],
+  { model }: SearchOptions,
+  allowance: Allowance,
+): Workload[] {
+  const split = (rest: Manifests, ignoreRoom = false) =>
+    rest.workloads.length === 0 ? [] : splitGroups(rest, nodes, model, ignoreRoom);
+  const blocked: Workload[] = [];
+  const waiting = split(manifests);
+  for (let group = waiting.shift(); group; group = waiting.shift()) {
+    const { cannotStart, complete } = new GroupSearch(group, nodes, {
+      model,
+      likelyOnly: false,
+      allowance,
+    }).start();
+    if (cannotStart) {
+      const workload = blamed(cannotStart);
+      blocked.push(workload);
+      waiting.push(...split(without(group, workload)));
+    } else if (!complete) {
+      const parts = split(group, true);
+      if (parts.length > 1) waiting.push(...parts);
+    }
+  }
+  return blocked;
 }
 
 /** Whether a pod can stay without a node although some nodes are open. */

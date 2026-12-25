@@ -130,6 +130,13 @@ export class GroupSearch {
     };
   }
 
+  /** Only the beginning of `run`: whether the scheduler can start the workloads together. */
+  start(): Pick<GroupResult, 'cannotStart' | 'complete'> {
+    const stepper = this.#fullStepper(false);
+    const { stuck, complete } = this.#start(stepper);
+    return { cannotStart: stuck && { stepper, state: stuck }, complete };
+  }
+
   /** The number of placements can be far too large already, so the limits hold here, too. */
   #start(stepper: Stepper): InitialStates {
     const { allowance } = this.#options;

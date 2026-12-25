@@ -1,6 +1,6 @@
 import { Allowance } from '../check/allowance.ts';
 import { completeOptions, type PartialOptions, type SearchOptions } from '../check/options.ts';
-import { namesOf, Runner } from '../check/run.ts';
+import { listBlocked, namesOf, Runner } from '../check/run.ts';
 import type { Way } from '../check/ways.ts';
 import { chooseScope, without } from '../check/scope.ts';
 import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
@@ -75,7 +75,7 @@ interface Choice {
   /** Workloads of the group. */
   ids: ReadonlySet<string>;
   changes: Candidate[];
-  /** All startable workloads, with the changes and those of the fixes before. */
+  /** All workloads, with the changes and those of the fixes before. */
   changed: Manifests;
   /** `null` without a fix. */
   judgement: Judgement | null;
@@ -86,6 +86,9 @@ class FixFinder {
   readonly #options: SearchOptions;
   readonly #allowance: Allowance;
   readonly #crowded: Manifests[] = [];
+  /** Workloads that cannot start without a fix. A change of another workload can make room for them. */
+  #blocked: ReadonlySet<string> = new Set();
+  readonly #running = new WeakMap<Manifests, Manifests>();
 
   constructor(nodes: NodeSpec[], options: SearchOptions, allowance: Allowance) {
     this.#nodes = nodes;
@@ -95,7 +98,7 @@ class FixFinder {
 
   find(manifests: Manifests): Fix[] {
     const first = new Runner(this.#nodes, this.#options, this.#allowance).run(manifests);
-    // No small change makes room for a workload that cannot start.
+    this.#blocked = new Set(first.blocked.map(({ workload }) => idOf(workload)));
     const startable = first.blocked.reduce((rest, { workload }) => without(rest, workload), manifests);
     const broken = new Set(
       first.found.flatMap(({ search, ways, blockedDrain }) =>
@@ -107,7 +110,7 @@ class FixFinder {
       ...splitGroups(startable, this.#nodes, this.#options.model).filter(isBroken),
       ...first.found.flatMap(({ deadlock }) => (deadlock && !isBroken(deadlock) ? [deadlock] : [])),
     ].map(idsOf);
-    return this.#fixAll(groups, startable);
+    return this.#fixAll(groups, manifests);
   }
 
   /**
@@ -115,10 +118,10 @@ class FixFinder {
    * can bring groups together, because more pods can compete for room. When such a group has no fix yet, the first
    * attempt leaves it open and checks at the end; the second one takes no change that needs this.
    */
-  #fixAll(groups: ReadonlySet<string>[], startable: Manifests): Fix[] {
+  #fixAll(groups: ReadonlySet<string>[], original: Manifests): Fix[] {
     const hopeless = new Set<ReadonlySet<string>>();
     for (let mayLeaveOpen = true; ; mayLeaveOpen = false) {
-      let current = startable;
+      let current = original;
       const choices: Choice[] = [];
       for (const [index, ids] of groups.entries()) {
         const known = choices.find((other) => other.judgement && [...ids].some((id) => other.ids.has(id)));
@@ -133,9 +136,9 @@ class FixFinder {
         current = choice.changed;
         choices.push(choice);
       }
-      const failed = choices.filter((choice) => !this.#holdsAtTheEnd(choice, startable, current));
+      const failed = choices.filter((choice) => !this.#holdsAtTheEnd(choice, original, current));
       if (failed.length === 0) {
-        for (const choice of choices) choice.fix.needs = this.#needsOf(choice, startable, groups);
+        for (const choice of choices) choice.fix.needs = this.#needsOf(choice, original, groups);
         return choices.map(({ fix }) => fix);
       }
       if (!this.#hasAllowance()) {
@@ -150,11 +153,11 @@ class FixFinder {
   }
 
   /** Later fixes can have changed what the search has to look at. */
-  #holdsAtTheEnd({ fix, ids, judgement }: Choice, startable: Manifests, current: Manifests): boolean {
+  #holdsAtTheEnd({ fix, ids, judgement }: Choice, original: Manifests, current: Manifests): boolean {
     if (!judgement) return true;
     const final = this.#around(ids, current);
     if (isSameInput(final, judgement.manifests)) return true;
-    const { verdict, states } = this.#judgeTogether(startable, final);
+    const { verdict, states } = this.#judgeTogether(original, final);
     if (verdict === 'crowded') {
       fix.sharedRoom = namesOf(final);
       return true;
@@ -167,11 +170,11 @@ class FixFinder {
   /** Tries the fix without the others, because a reader may apply only this one. */
   #needsOf(
     { fix, ids, changes, judgement }: Choice,
-    startable: Manifests,
+    original: Manifests,
     groups: ReadonlySet<string>[],
   ): string[] {
     if (!judgement) return [];
-    const changed = applyAll(changes, startable);
+    const changed = applyAll(changes, original);
     const around = fix.sharedRoom.length > 0 ? ids : idsOf(this.#around(ids, changed));
     const others = groups.filter((group) => ![...group].some((id) => ids.has(id)));
     const isHarmful = (group: ReadonlySet<string>) =>
@@ -182,7 +185,7 @@ class FixFinder {
       const all = new Set(others.flatMap((group) => [...group]));
       if (isHarmful(all)) harmful.push(all);
     }
-    return harmful.flatMap((group) => namesOf(this.#select(startable, group)));
+    return harmful.flatMap((group) => namesOf(this.#select(original, group)));
   }
 
   #canBreak(ids: ReadonlySet<string>, manifests: Manifests): boolean {
@@ -285,11 +288,23 @@ class FixFinder {
     return judgement;
   }
 
-  /** The workloads together with all that can influence them. */
-  #around(ids: ReadonlySet<string>, manifests: Manifests): Manifests {
+  /** The workloads together with all that can influence them, as a search of these manifests would find them. */
+  #around(ids: ReadonlySet<string>, input: Manifests): Manifests {
+    const manifests = this.#withoutBlocked(input);
     const groups = splitGroups(manifests, this.#nodes, this.#options.model).map(idsOf);
     const members = groups.filter((group) => [...group].some((id) => ids.has(id)));
     return this.#select(manifests, new Set(members.flatMap((group) => [...group])));
+  }
+
+  #withoutBlocked(manifests: Manifests): Manifests {
+    if (this.#blocked.size === 0) return manifests;
+    const known = this.#running.get(manifests);
+    if (known) return known;
+    const running = listBlocked(manifests, this.#nodes, this.#options, this.#allowance)
+      .filter((workload) => this.#blocked.has(idOf(workload)))
+      .reduce((rest, workload) => without(rest, workload), manifests);
+    this.#running.set(manifests, running);
+    return running;
   }
 
   #select(manifests: Manifests, ids: ReadonlySet<string>): Manifests {
