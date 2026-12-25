@@ -16,6 +16,21 @@ export const Refusal = {
 } as const;
 export type Refusal = (typeof Refusal)[keyof typeof Refusal];
 
+interface SpreadCount {
+  counts: Int32Array;
+  onNode: Int32Array;
+  /** 1 for each domain with a node that takes part. */
+  eligible: Uint8Array;
+  minimum: number;
+}
+
+interface Nominated {
+  kind: number;
+  node: number;
+}
+
+const NOBODY: Nominated[] = [];
+
 /**
  * The filter plugins of the scheduler. `prepare` reads the pods of a state once for one pod kind;
  * `refusal` then answers for each node.
@@ -30,7 +45,9 @@ export class Scheduler {
   #repelled: Uint8Array[] = [];
   #company: Uint8Array[] = [];
   #anyCompany = false;
-  #spread: { counts: Int32Array; onNode: Int32Array; minimum: number }[] = [];
+  #spread: SpreadCount[] = [];
+  /** Kinds and nodes of the nominated pods to which this pod has to yield. */
+  #nominated = NOBODY;
 
   constructor(world: World, codec: Codec) {
     this.#world = world;
@@ -44,7 +61,8 @@ export class Scheduler {
     this.#rules = this.#world.rules[kind]!;
     if (!this.#world.constrainedPlacement) return;
     const { repelledBy, attractedTo, hardSpread } = this.#rules;
-    if (this.#world.contention) this.#addUp(state, kind, removed);
+    this.#nominated = this.#nominatedPods(state, kind);
+    if (this.#world.contention) this.#addUp(state, removed);
     this.#repelled = repelledBy.map((rule) => this.#domainsWith(state, rule, removed));
     this.#company = attractedTo.map((rule) => this.#domainsWith(state, rule, removed));
     this.#anyCompany = this.#company.some((domains) => domains.includes(1));
@@ -61,11 +79,19 @@ export class Scheduler {
     if (flags & NodeFlag.Detected && !rules.toleratesUnreachable) return Refusal.NotReady;
     if (!this.#world.constrainedPlacement) return Refusal.None;
     if (this.#world.contention && !this.#hasRoom(node)) return Refusal.Room;
-    if (!rules.hardSpread.every((rule, index) => this.#keepsSpread(rule, index, node))) return Refusal.Spread;
+    // The filters run twice: with the pods that are nominated for this node and without them.
+    const nominated =
+      this.#nominated.length === 0 ? NOBODY : this.#nominated.filter((pod) => pod.node === node);
+    const keepsSpread = (rule: SpreadRule, index: number) =>
+      this.#keepsSpread(rule, index, node, 0) &&
+      (nominated.length === 0 ||
+        this.#keepsSpread(rule, index, node, nominated.filter(({ kind }) => rule.matches[kind]).length));
+    if (!rules.hardSpread.every(keepsSpread)) return Refusal.Spread;
     if (!this.#hasCompany(rules, node)) return Refusal.Affinity;
-    if (rules.repelledBy.some((rule, index) => this.#marked(this.#repelled[index]!, rule, node))) {
-      return Refusal.AntiAffinity;
-    }
+    const isRepelled = (rule: AffinityRule, index: number) =>
+      this.#marked(this.#repelled[index]!, rule, node) ||
+      (rule.domains[node]! >= 0 && nominated.some(({ kind }) => rule.matches[kind] === 1));
+    if (rules.repelledBy.some(isRepelled)) return Refusal.AntiAffinity;
     return Refusal.None;
   }
 
@@ -79,29 +105,43 @@ export class Scheduler {
   }
 
   /**
-   * Requests of all pods on the nodes, terminating ones included, and of pods that are nominated for a node
-   * and are at least as important: runtime/framework.go RunFilterPluginsWithNominatedPods.
+   * Pods that wait for a node which a preemption clears for them, if they are at least as important:
+   * runtime/framework.go RunFilterPluginsWithNominatedPods.
    */
-  #addUp(state: State, kind: number, removed: Uint8Array | null): void {
-    const { workloads, kinds, resourceNames } = this.#world;
-    const own = kinds[kind]!.pod;
-    const size = resourceNames.length;
-    this.#used.fill(0);
-    let ownNomination = false;
+  #nominatedPods(state: State, kind: number): Nominated[] {
+    const { workloads, kinds } = this.#world;
+    const { priority } = kinds[kind]!.pod;
+    const found: Nominated[] = [];
+    let isSelfFound = false;
     for (let i = 0; i < state.count; i++) {
       const pod = state.pods[i]!;
       const node = this.#codec.node(pod);
-      if (node < 0 || removed?.[i]) continue;
-      const { pod: other, workload } = kinds[this.#codec.kind(pod)]!;
-      if (this.#codec.phase(pod) === Phase.Unscheduled) {
-        if (other.priority < own.priority || workloads[workload]!.spec.kind === 'DaemonSet') continue;
-        if (this.#codec.kind(pod) === kind && !ownNomination) {
-          ownNomination = true;
-          continue;
-        }
-      }
-      for (let r = 0; r < size; r++) this.#used[node * size + r]! += other.requests[r]!;
+      if (node < 0 || this.#codec.phase(pod) !== Phase.Unscheduled) continue;
+      const other = this.#codec.kind(pod);
+      const { pod: spec, workload } = kinds[other]!;
+      if (spec.priority < priority || workloads[workload]!.spec.kind === 'DaemonSet') continue;
+      if (other === kind && !isSelfFound) isSelfFound = true;
+      else found.push({ kind: other, node });
     }
+    return found;
+  }
+
+  /** Requests of all pods on the nodes, terminating ones included, and of the nominated pods. */
+  #addUp(state: State, removed: Uint8Array | null): void {
+    const { kinds, resourceNames } = this.#world;
+    const size = resourceNames.length;
+    this.#used.fill(0);
+    const add = (kind: number, node: number) => {
+      const { requests } = kinds[kind]!.pod;
+      for (let r = 0; r < size; r++) this.#used[node * size + r]! += requests[r]!;
+    };
+    for (let i = 0; i < state.count; i++) {
+      const pod = state.pods[i]!;
+      const node = this.#codec.node(pod);
+      if (node < 0 || removed?.[i] || this.#codec.phase(pod) === Phase.Unscheduled) continue;
+      add(this.#codec.kind(pod), node);
+    }
+    for (const { kind, node } of this.#nominated) add(kind, node);
   }
 
   /** https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/scheduler/framework/plugins/noderesources/fit.go */
@@ -143,7 +183,7 @@ export class Scheduler {
   }
 
   /** podtopologyspread/filtering.go calPreFilterState; terminating pods do not count. */
-  #countSpread(state: State, rule: SpreadRule, removed: Uint8Array | null) {
+  #countSpread(state: State, rule: SpreadRule, removed: Uint8Array | null): SpreadCount {
     const { constraint, domains, domainCount, counted, matches } = rule;
     const nodes = this.#world.nodes.length;
     const counts = new Int32Array(domainCount);
@@ -169,26 +209,43 @@ export class Scheduler {
       counts[domains[node]!]!++;
       onNode[node]!++;
     }
-    let minimum = Infinity;
-    let eligibleDomains = 0;
-    for (let domain = 0; domain < domainCount; domain++) {
-      if (eligible[domain] === 0) continue;
-      eligibleDomains++;
-      minimum = Math.min(minimum, counts[domain]!);
-    }
-    return { counts, onNode, minimum: eligibleDomains < constraint.minDomains ? 0 : minimum };
+    return { counts, onNode, eligible, minimum: smallest(rule, { counts, eligible }) };
   }
 
-  #keepsSpread(rule: SpreadRule, index: number, node: number): boolean {
+  /** `guests` are matching pods that this node may get, but does not have yet. */
+  #keepsSpread(rule: SpreadRule, index: number, node: number, guests: number): boolean {
     const domain = rule.domains[node]!;
     if (domain < 0) return false;
-    const { counts, onNode, minimum } = this.#spread[index]!;
+    const spread = this.#spread[index]!;
+    const { counts, onNode } = spread;
+    const { constraint } = rule;
+    // A node that takes no part does not count its pods either.
+    const more = rule.counted[node] === 0 ? 0 : guests;
     const { workloads, kinds } = this.#world;
-    if (workloads[kinds[this.#kind]!.workload]!.spec.kind === 'DaemonSet' && rule.constraint.honorAffinity) {
+    if (workloads[kinds[this.#kind]!.workload]!.spec.kind === 'DaemonSet' && constraint.honorAffinity) {
       // The controller ties each pod to its node with a node affinity, so no other node takes part in the count.
-      const lowest = rule.constraint.minDomains > 1 ? 0 : onNode[node]!;
-      return onNode[node]! + Number(rule.selfMatch) - lowest <= rule.constraint.maxSkew;
+      const pods = onNode[node]! + more;
+      const lowest = constraint.minDomains > 1 ? 0 : pods;
+      return pods + Number(rule.selfMatch) - lowest <= constraint.maxSkew;
     }
-    return counts[domain]! + Number(rule.selfMatch) - minimum <= rule.constraint.maxSkew;
+    const minimum = more === 0 ? spread.minimum : smallest(rule, spread, domain, more);
+    return counts[domain]! + more + Number(rule.selfMatch) - minimum <= constraint.maxSkew;
   }
+}
+
+/** The number of pods in the emptiest domain, when `more` pods come to one of them. */
+function smallest(
+  { constraint, domainCount }: SpreadRule,
+  { counts, eligible }: Pick<SpreadCount, 'counts' | 'eligible'>,
+  domain = -1,
+  more = 0,
+): number {
+  let minimum = Infinity;
+  let eligibleDomains = 0;
+  for (let other = 0; other < domainCount; other++) {
+    if (eligible[other] === 0) continue;
+    eligibleDomains++;
+    minimum = Math.min(minimum, counts[other]! + (other === domain ? more : 0));
+  }
+  return eligibleDomains < constraint.minDomains ? 0 : minimum;
 }
