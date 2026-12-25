@@ -79,11 +79,14 @@ one step, unlucky prints the two steps that work.
 
 ## Check a change
 
-Manifests that are fine can still be impossible to roll out. Here one pod per zone becomes one pod per node, with three
-pods instead of two:
+Manifests that are fine can still be impossible to roll out. Here [one pod per zone](test/readme/old.yaml) becomes
+[one pod per node](test/readme/shop.yaml), with three pods instead of two. `--budget 0` means no other event:
 
 ```
-$ git show main:shop.yaml | node unlucky.mjs --nodes 4 --zones 2 --before - shop.yaml
+$ git show main:shop.yaml | node unlucky.mjs --nodes 4 --zones 2 --budget 0 --before - shop.yaml
+Checked 1 workload without a Service: checkout.
+Found 1 stuck rollout.
+
 ✗ A rollout of Deployment/checkout can stay stuck for ever. The change alone is
   enough.
   shop.yaml:1
@@ -99,10 +102,15 @@ $ git show main:shop.yaml | node unlucky.mjs --nodes 4 --zones 2 --before - shop
     against the pod of checkout (version 1) on node-d.
     Deployment/checkout may not delete an old pod before a new one is ready
     (maxSurge 0, maxUnavailable 1).
+
+Searched 6 states in less than 0.1 s: starting with the change of the manifests;
+up to 0 events from {rollout, drain, node-failure, zone-failure, crash,
+scale-down}; at most 1 failure; at most 1 drain at the same time; 4 invented
+nodes in 2 zones with unlimited room.
 ```
 
-With `--before` the search starts from a cluster that runs the old manifests, applies the new ones, and goes on with the
-same budget of events. `fix` and `replay` take the option, too.
+With `--before` the search starts from a cluster that runs the old manifests, applies the new ones, and goes on from
+there with the usual budget of events. `fix` and `replay` take the option, too.
 
 ## What it assumes
 
