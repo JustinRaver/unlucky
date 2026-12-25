@@ -181,6 +181,20 @@ The comparison counts a case here only when everything that the difference canno
   The comparison repeats the event in the model with single deletions, with all other steps in between, and accepts
   exactly those states.
 
+- **A quota can have room before the controller notices that its pod is gone.** Quotas and workloads have controllers
+  with caches of their own. While a parallel StatefulSet still sees the stopped pod 0, it can fill the room of the quota
+  with pod 2; the model creates pod 0 again. The number of pods is the same, but not which ones. A search looks at
+  the number of ready pods, so the difference matters only when a constraint treats the pods differently, for example
+  after a rollout with a partition. unlucky does not explore this, also not with `--races`.
+- **A Deployment can count a lost pod as available.** Its controller takes the number of available pods from the
+  status of its ReplicaSets, and that can be some milliseconds old. A rollout then shrinks another ReplicaSet
+  than in the model, or shrinks one too early. Usually that is the same as a rollout that acts just before the pod is
+  lost, and `--races` explores that. It is not when the size changes in between, for example when a rollout sets the
+  size from the manifest and an autoscaler raises it again: **unlucky can miss an outage there**.
+
+  For both, the comparison repeats the event in the model with this delay and accepts exactly those states. It also
+  compares the size of each ReplicaSet, because a rollout that took another way may show it only at a later event.
+
 - **`nodeAffinityPolicy: Ignore` is not part of the comparison**, because the cases share a cluster and the
   scheduler would see the nodes of the others. Unit tests cover it.
 - **Quotas count a stopping pod on a dead node for up to 5 minutes longer.** The comparison makes the pause of
@@ -204,8 +218,8 @@ It cannot force the order of two controllers that act at the same moment, a budg
 or a tie between victims of a preemption, which the scheduler breaks by start time. In three more cases it says that it
 cannot repeat the story, and does not count that as a difference:
 
-- a quota has room for only some of the pods that several controllers want at the same moment, and others got in than
-  in the story;
+- a quota has room for only some of the pods that several controllers or several ReplicaSets of one Deployment want at
+  the same moment, and others got in than in the story;
 - a rollout of a DaemonSet takes its pods in random order, and it took others than in the story;
 - a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 
