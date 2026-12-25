@@ -1,7 +1,7 @@
 import { NodeFlag, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { allowedSize } from '../model/world.ts';
-import type { KubeObject } from './api.ts';
+import { ApiError, type KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { type Driver, observe, podsOn } from './driver.ts';
 import { isPodReady } from './snapshot.ts';
@@ -77,7 +77,13 @@ export class Release {
         await this.#driver.completeDrain(node, this.#stepper.world.options.drainedNodes);
         changes++;
       }
-      for (const pod of pods) if (await this.#open(pod, down)) changes++;
+      for (const pod of pods) {
+        const isChange = this.#open(pod, down).catch((error: unknown) => {
+          if (isGone(pod, error)) return true;
+          throw error;
+        });
+        if (await isChange) changes++;
+      }
       if (changes === 0) return;
     }
   }
@@ -101,6 +107,14 @@ export class Release {
     }
     return isNew || !marks[mark] || Boolean(pod.spec?.schedulingGates);
   }
+}
+
+/**
+ * Opening one gate can make a controller delete a pod that was seen before it, for example an old one when a new one
+ * gets ready. Without a node it goes at once; any other pod stays until its kubelet has stopped it, which needs a mark.
+ */
+function isGone({ spec }: KubeObject, error: unknown): boolean {
+  return !spec?.nodeName && error instanceof ApiError && error.status === 404;
 }
 
 /** Whether it has been ready for so long that no `minReadySeconds` matters. */
