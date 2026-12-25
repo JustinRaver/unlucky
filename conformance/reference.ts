@@ -80,7 +80,25 @@ export class Reference {
   }
 
   apply(event: ClusterEvent): void {
+    if (event.kind === 'node-back') this.#completeDeletions(event.nodes);
     this.possible = this.possible.flatMap((state) => this.#after(state, event));
+  }
+
+  /**
+   * In the model a node comes back and completes its deletions at one moment. The driver cannot do both at once: first
+   * the old pods go, the cluster settles, and then the node is ready.
+   */
+  #completeDeletions(nodes: number[]): void {
+    const { codec } = this.stepper;
+    this.possible = this.possible.map((state) => {
+      const next = this.#copy(state);
+      for (let i = next.count - 1; i >= 0; i--) {
+        const pod = next.pods[i]!;
+        if (codec.phase(pod) === Phase.Terminating && nodes.includes(codec.node(pod))) next.removeAt(i);
+      }
+      return next;
+    });
+    this.settle();
   }
 
   #after(state: State, event: ClusterEvent): State[] {
