@@ -5,9 +5,10 @@ import { Refusal } from '../model/scheduler.ts';
 import { tolerates } from '../model/scheduling.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import { isExternal } from '../model/steps.ts';
+import { isExternal, Step } from '../model/steps.ts';
 import { kindOf, type ModelBudget, type ModelService, type ModelWorkload } from '../model/world.ts';
-import { count, listOf, Narrator } from './words.ts';
+import type { Trace, TraceStep } from '../search/trace.ts';
+import { count, isNumbered, listOf, Narrator } from './words.ts';
 
 const REFUSALS: Record<Refusal, string> = {
   [Refusal.None]: 'would take it',
@@ -17,7 +18,7 @@ const REFUSALS: Record<Refusal, string> = {
   [Refusal.Room]: 'has no room for its requests',
   [Refusal.Spread]: 'would break its topology spread constraint',
   [Refusal.Affinity]: 'has none of the pods that its pod affinity requires',
-  [Refusal.AntiAffinity]: 'is refused by required pod anti-affinity',
+  [Refusal.AntiAffinity]: 'is refused by required anti-affinity',
   [Refusal.Gone]: 'is gone',
 };
 
@@ -132,13 +133,14 @@ export class Explainer {
     return reasons;
   }
 
-  /** What the pods of a service that are not ready wait for. */
-  whyServiceIsDown(state: State, service: ModelService): string[] {
-    return this.whyPodsWait(state, (kind) => service.kinds[kind] === 1);
+  /** What the pods of a service that are not ready wait for at the end of a trace. */
+  whyServiceIsDown({ start, steps }: Trace, service: ModelService): string[] {
+    const end = steps.at(-1)?.after ?? start;
+    return this.whyPodsWait(end, (kind) => service.kinds[kind] === 1, steps);
   }
 
-  /** For pods without a node: what every node says. */
-  whyPodsWait(state: State, isMeant: (kind: number) => boolean): string[] {
+  /** For pods without a node: what every node says. After `steps` this is only a moment, so they give the time. */
+  whyPodsWait(state: State, isMeant: (kind: number) => boolean, steps?: TraceStep[]): string[] {
     const { world, codec, scheduler } = this.#stepper;
     const reasons: string[] = [];
     this.#eachGroup(state, (pod, amount) => {
@@ -152,7 +154,7 @@ export class Explainer {
         if (pinned >= 0 && node !== pinned) continue;
         const answer = scheduler.refusal(state, node);
         isPlaceable ||= answer === Refusal.None;
-        const text = this.#refusalOf(pod, node, answer);
+        const text = this.#refusalOf(state, pod, node, answer);
         answers.set(text, [...(answers.get(text) ?? []), world.nodes[node]!.name]);
       }
       if (isPlaceable) return;
@@ -164,13 +166,58 @@ export class Explainer {
         amount === 1
           ? this.#narrator.podName(state, pod)
           : `${count(amount, 'pod')} of ${this.#ownerOf(pod)}`;
-      reasons.push(`${capitalize(who)} cannot be placed: ${parts.join('; ')}.`);
+      reasons.push(
+        steps
+          ? `${this.#newPod(pod, amount, steps)} for a node: ${parts.join('; ')}.`
+          : `${capitalize(who)} cannot be placed: ${parts.join('; ')}.`,
+      );
     });
     return reasons;
   }
 
-  /** Names what is missing on the node, where a label or a taint decides. */
-  #refusalOf(pod: number, node: number, answer: Refusal): string {
+  /** Such as "After step 2 the pod of web that replaces the evicted one still waits". */
+  #newPod(pod: number, amount: number, steps: TraceStep[]): string {
+    const isOwn = (other: number) => this.#stepper.workloadOf(other) === this.#stepper.workloadOf(pod);
+    const events = steps.filter(({ step }) => isNumbered(step)).length;
+    const evicted = steps.filter(({ step, subject }) => step === Step.Evict && isOwn(subject)).length;
+    const deployed = steps.some(({ step, subject }) => step === Step.Rollout && isOwn(subject));
+    const when = events === 0 ? 'At the start' : `After step ${events}`;
+    const owner = this.#ownerOf(pod);
+    if (amount > 1) return `${when} ${count(amount, 'new pod')} of ${owner} still wait`;
+    const reason = evicted === 1 && !deployed ? ' that replaces the evicted one' : '';
+    return `${when} the ${reason ? '' : 'new '}pod of ${owner}${reason} still waits`;
+  }
+
+  /** The pod that keeps others out of the topology domain of the node; one that stays comes before one that goes. */
+  #opponent(state: State, pod: number, node: number): string {
+    const { world, codec } = this.#stepper;
+    const rules = world.rules[codec.kind(pod)]!.repelledBy;
+    const others = [...state.pods.subarray(0, state.count)].filter((other) => {
+      const place = codec.node(other);
+      if (place < 0 || codec.phase(other) === Phase.Unscheduled) return false;
+      return rules.some(
+        ({ domains, matches }) =>
+          domains[node]! >= 0 && domains[place] === domains[node] && matches[codec.kind(other)] === 1,
+      );
+    });
+    const isLeaving = (other: number) => codec.phase(other) === Phase.Terminating;
+    const other = others.find((one) => !isLeaving(one)) ?? others[0]!;
+    const place = codec.node(other);
+    const isDown = (state.head[codec.layout.node + place]! & NodeFlag.Down) !== 0;
+    const who = this.#narrator.podName(state, other).replace(/^a pod/, 'the pod');
+    const condition = isLeaving(other)
+      ? ', which is still terminating'
+      : isDown
+        ? ', which does not run'
+        : '';
+    return `${who} on ${world.nodes[place]!.name}${condition}`;
+  }
+
+  /** Names what is missing on the node, where a label or a taint decides, or the pod that decides. */
+  #refusalOf(state: State, pod: number, node: number, answer: Refusal): string {
+    if (answer === Refusal.AntiAffinity) {
+      return `is refused by the required anti-affinity against ${this.#opponent(state, pod, node)}`;
+    }
     const { world, codec } = this.#stepper;
     const { template } = this.#stepper.workloadOf(pod).spec;
     const { labels, taints, name } = world.nodes[node]!;

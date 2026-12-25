@@ -26,6 +26,9 @@ const AFTER_DRAIN = {
   leave: ' and somebody deletes the node',
 };
 
+/** Steps that a report gives a number. */
+export const isNumbered = isEvent;
+
 /** How many pods of a service are ready, and how many its workloads want. */
 export interface Readiness {
   service: string;

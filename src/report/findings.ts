@@ -95,7 +95,7 @@ function describeFinding(
         minReady: service.minReady,
         ...common,
         onePod: events === 1 && atStart === 1 && service.minReady === 1,
-        why: explainer.whyServiceIsDown(end, service),
+        why: explainer.whyServiceIsDown(trace, service),
       };
     }
     case 'stuck-drain': {
