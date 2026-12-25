@@ -3,7 +3,7 @@ import { readObjects, type SourceFile } from '../manifest/parse.ts';
 import type { Requirement } from '../manifest/selector.ts';
 import type { NodeSpec, PodTemplate } from '../manifest/types.ts';
 import type { KubeObject } from './api.ts';
-import { GATE, MARK } from './stages.ts';
+import { GATE, HOLD_SECONDS, MARK } from './stages.ts';
 
 /** In the order in which a cluster needs them. */
 const APPLIED_KINDS = [
@@ -170,7 +170,11 @@ function prepare(object: JsonRecord, gated: boolean): KubeObject {
     return {
       ...rest,
       metadata,
-      spec: { ...spec, template: prepareTemplate(asRecord(spec.template, 'template'), gated) },
+      spec: {
+        ...spec,
+        ...(gated ? holdAvailability(spec) : {}),
+        template: prepareTemplate(asRecord(spec.template, 'template'), gated),
+      },
     } as unknown as KubeObject;
   }
   if (kind === 'Pod') {
@@ -190,6 +194,12 @@ function prepare(object: JsonRecord, gated: boolean): KubeObject {
   return { ...rest, metadata } as unknown as KubeObject;
 }
 
+/** Longer than any replay: only the replay says when a pod has been ready for long enough; see `Driver.age`. */
+function holdAvailability(spec: JsonRecord): JsonRecord {
+  if (!spec.minReadySeconds) return {};
+  return { minReadySeconds: HOLD_SECONDS, progressDeadlineSeconds: 2 * HOLD_SECONDS };
+}
+
 function prepareTemplate(template: JsonRecord, gated: boolean): JsonRecord {
   const metadata = asRecord(template.metadata, 'template.metadata');
   const spec = asRecord(template.spec, 'template.spec');
@@ -200,8 +210,9 @@ function prepareTemplate(template: JsonRecord, gated: boolean): JsonRecord {
         POD_FIELDS.filter((field) => field in spec).map((field) => [field, spec[field]!]),
       ),
       ...(gated && !spec.nodeName ? { schedulingGates: [{ name: GATE }] } : {}),
-      // The real default of 30 seconds would only make a deletion on a dead machine look slow.
-      terminationGracePeriodSeconds: 1,
+      // The real default of 30 seconds would only make a deletion on a dead machine look slow. With gates the replay
+      // says when a pod has stopped, and its grace period must not end before.
+      terminationGracePeriodSeconds: gated ? HOLD_SECONDS : 1,
       containers: asArray(spec.containers, 'containers').map(prepareContainer),
       ...(spec.initContainers
         ? { initContainers: asArray(spec.initContainers, 'initContainers').map(prepareContainer) }

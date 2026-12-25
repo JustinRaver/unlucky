@@ -12,6 +12,29 @@ export function isBoundAtBirth(stepper: Stepper, pod: number): boolean {
  * allow the second pod of a node only when the other nodes have one.
  */
 export function placementOrder(stepper: Stepper, target: State): number[] {
+  const order = findOrder(stepper, target, true) ?? findOrder(stepper, target, false);
+  if (!order) throw new Error('the scheduler cannot place the pods of the first state one after the other');
+  return order;
+}
+
+/** Whether each StatefulSet gets its pods in the order of their ordinals. */
+export function isByOrdinal(stepper: Stepper, order: number[]): boolean {
+  const ordinalOf = (pod: number) => stepper.world.kinds[stepper.codec.kind(pod)]!.ordinal;
+  return order.every((pod, index) =>
+    order
+      .slice(0, index)
+      .every(
+        (other) =>
+          stepper.workloadOf(other) !== stepper.workloadOf(pod) || ordinalOf(other) <= ordinalOf(pod),
+      ),
+  );
+}
+
+/**
+ * An ordered StatefulSet creates a pod only when the ones before it are ready. But some first states need a past in
+ * which one of its pods moved, so an order without this rule counts, too.
+ */
+function findOrder(stepper: Stepper, target: State, byOrdinal: boolean): number[] | null {
   const { world, codec, scheduler } = stepper;
   const state = stepper.newState();
   world.nodes.forEach((node, index) => {
@@ -21,8 +44,7 @@ export function placementOrder(stepper: Stepper, target: State): number[] {
   const ordinalOf = (pod: number) => world.kinds[codec.kind(pod)]!.ordinal;
   const isNext = (pod: number, rest: number[]) => {
     const workload = stepper.workloadOf(pod);
-    // The controller creates such a pod only when the ones before it are ready.
-    const isOrdered = workload.spec.kind === 'StatefulSet' && !workload.spec.parallel;
+    const isOrdered = byOrdinal && workload.spec.kind === 'StatefulSet' && !workload.spec.parallel;
     return (
       !isOrdered ||
       !rest.some((other) => stepper.workloadOf(other) === workload && ordinalOf(other) < ordinalOf(pod))
@@ -52,8 +74,5 @@ export function placementOrder(stepper: Stepper, target: State): number[] {
     return false;
   };
   const atBirth = all.filter((pod) => isBoundAtBirth(stepper, pod));
-  if (!placeRest([...atBirth, ...all.filter((pod) => !atBirth.includes(pod))])) {
-    throw new Error('the scheduler cannot place the pods of the first state one after the other');
-  }
-  return order;
+  return placeRest([...atBirth, ...all.filter((pod) => !atBirth.includes(pod))]) ? order : null;
 }

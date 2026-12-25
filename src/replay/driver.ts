@@ -3,7 +3,7 @@ import type { ModelOptions } from '../model/options.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
-import { MARK } from './stages.ts';
+import { HOLD_SECONDS, MARK } from './stages.ts';
 import {
   type Everything,
   lostNodes,
@@ -132,6 +132,7 @@ export class Driver {
           `this machine is too busy: kwok sent no sign of life for ${lost.length} nodes in time`,
         );
       }
+      if (this.#gated) await this.#expireOnDeadNodes(everything.pods);
       const problem =
         before.open > 0
           ? `${before.open} items in the queues`
@@ -149,6 +150,22 @@ export class Driver {
     const silent = await Promise.all([...this.#silent].map((node) => this.#describeNode(node)));
     throw new Error(
       [`the cluster did not settle within ${this.#limitMs / 1000} s: ${reason}`, ...silent].join('\n'),
+    );
+  }
+
+  /**
+   * With gates a pod may stop for as long as the story wants, so its grace period is long. On a dead machine it has to
+   * run out, because a quota counts the pod until then.
+   */
+  async #expireOnDeadNodes(pods: KubeObject[]): Promise<void> {
+    const { api } = this.#cluster;
+    const waiting = pods.filter(
+      ({ metadata }) => metadata.annotations?.[MARK.frozen] && (metadata.deletionGracePeriodSeconds ?? 0) > 1,
+    );
+    await Promise.all(
+      waiting.map(({ metadata }) =>
+        api.request('DELETE', api.path('Pod', metadata.namespace!, metadata.name), { gracePeriodSeconds: 1 }),
+      ),
     );
   }
 
@@ -293,7 +310,9 @@ export class Driver {
     }
     // The containers start again, so for a moment none of them is ready.
     for (const pod of podsOn(node, pods)) {
-      if (!pod.metadata.deletionTimestamp) await this.crash(pod);
+      // The kubelet completes the deletions that waited for it.
+      if (pod.metadata.deletionTimestamp) await this.annotate(pod, MARK.finish, 'true');
+      else await this.crash(pod);
       await this.annotate(pod, MARK.frozen, null);
     }
   }
@@ -309,6 +328,13 @@ export class Driver {
     }));
     const { namespace, name } = pod.metadata;
     await this.#cluster.api.patch('Pod', namespace!, name, { status: { conditions } }, 'status');
+  }
+
+  /** Makes a ready pod look as if it had been ready for a long time, which is all that `minReadySeconds` asks for. */
+  async age({ metadata }: KubeObject): Promise<void> {
+    const lastTransitionTime = new Date(Date.now() - 2 * HOLD_SECONDS * 1000).toISOString();
+    const patch = { status: { conditions: [{ type: 'Ready', status: 'True', lastTransitionTime }] } };
+    await this.#cluster.api.patch('Pod', metadata.namespace!, metadata.name, patch, 'status');
   }
 
   async annotate({ metadata }: KubeObject, name: string, value: string | null): Promise<void> {

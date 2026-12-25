@@ -11,7 +11,7 @@ import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
-import { isBoundAtBirth, placementOrder } from './order.ts';
+import { isBoundAtBirth, isByOrdinal, placementOrder } from './order.ts';
 import {
   isPodReady,
   lineOfClusterPod,
@@ -21,7 +21,7 @@ import {
   snapshotOfCluster,
   snapshotOfModel,
 } from './snapshot.ts';
-import { GATE, MARK } from './stages.ts';
+import { GATE, HOLD_SECONDS, MARK } from './stages.ts';
 import { endpointsOf, type Everything } from './unfinished.ts';
 
 /** The control plane decided something at the start that the replay cannot steer, so there is no story to repeat. */
@@ -29,8 +29,6 @@ export class OtherStart extends Error {}
 
 class MissingPod extends Error {}
 
-/** Longer than any replay. */
-const HOLD_SECONDS = 3600;
 const QUOTA_RACE =
   'a quota has no room for all pods at the start, and the controllers let in others than in this story';
 
@@ -133,6 +131,9 @@ export class Replay {
       await api.create({ apiVersion: 'v1', kind: 'Namespace', metadata: { name } });
     }
     await this.#untilServiceAccounts();
+    const order = placementOrder(this.#stepper, state);
+    const byOrdinal = isByOrdinal(this.#stepper, order);
+    const adopting: KubeObject[] = [];
     const own = new Set(world.workloads.map(({ spec }) => `${spec.kind}/${spec.namespace}/${spec.name}`));
     for (const object of clusterObjects(this.#files, { gated: true })) {
       const namespace = object.metadata.namespace ?? 'default';
@@ -157,22 +158,42 @@ export class Replay {
         const pod = (object.kind === 'Pod' ? object : object.spec!.template) as KubeObject;
         relaxPod(pod.spec!, workload.spec.template, world.nodes);
       }
+      if (!byOrdinal && object.kind === 'StatefulSet' && object.spec!.podManagementPolicy !== 'Parallel') {
+        adopting.push(structuredClone(object));
+        object.spec!.podManagementPolicy = 'Parallel';
+      }
       await api.create(object, namespace);
     }
     if (own.size === 0) return;
     // A StatefulSet creates a pod only when the one before is ready, so place and start one after the other.
-    for (const pod of placementOrder(this.#stepper, state)) {
+    for (const pod of order) {
       const target = this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet' ? codec.node(pod) : -1;
       const waiting = codec.pack(codec.kind(pod), target, Phase.Unscheduled);
       if (!isBoundAtBirth(this.#stepper, pod)) await this.#place(waiting, codec.node(pod));
       await this.#markPod(codec.pack(codec.kind(pod), codec.node(pod), Phase.Bound), MARK.start);
+      if (this.#stepper.workloadOf(pod).spec.minReadySeconds > 0)
+        await this.#age(codec.withPhase(pod, Phase.Ready));
     }
+    await this.#driver.untilQuiet();
+    for (const set of adopting) await this.#adopt(set);
     await this.#driver.untilQuiet();
     await this.#driver.pause(
       pausedDeployments(this.#files).filter(({ metadata: { namespace = 'default' } }) =>
         this.#namespaces.has(namespace),
       ),
     );
+  }
+
+  /** Puts a StatefulSet with the wanted policy in the place of a parallel one; it takes over the pods. */
+  async #adopt(set: KubeObject): Promise<void> {
+    const { api } = this.#cluster;
+    const { namespace = 'default', name } = set.metadata;
+    await api.request('DELETE', api.path('StatefulSet', namespace, name), { propagationPolicy: 'Orphan' });
+    const end = Date.now() + 30_000;
+    while ((await api.list('StatefulSet', namespace)).some(({ metadata }) => metadata.name === name)) {
+      if (Date.now() > end) throw new Error(`StatefulSet ${namespace}/${name} still exists after 30 s`);
+    }
+    await api.create(set, namespace);
   }
 
   async #untilServiceAccounts(): Promise<void> {
@@ -256,6 +277,7 @@ export class Replay {
       case Step.Preempt:
         return this.#place(subject, detail);
       case Step.PodAvailable:
+        return this.#age(subject);
       case Step.SyncDeployment:
       case Step.DeletePods:
       case Step.CreatePods:
@@ -324,6 +346,14 @@ export class Replay {
 
   async #markPod(pod: number, mark: string): Promise<void> {
     await this.#driver.annotate(await this.#findPod(pod), mark, 'true');
+  }
+
+  /** Lets one of the pods that have just become ready count as available. */
+  async #age(pod: number): Promise<void> {
+    const ready = this.#matching(await this.#atRest(), pod).find((candidate) => !isAged(candidate));
+    if (!ready)
+      throw new MissingPod(`the cluster has no "${lineOfModelPod(this.#stepper, pod)}" that is new`);
+    await this.#driver.age(ready);
   }
 
   /** A real pod that looks like the one of the trace. */
@@ -455,6 +485,10 @@ export class Replay {
         const marks = pod.metadata.annotations ?? {};
         if (marks[MARK.frozen]) continue;
         const mark = pod.metadata.deletionTimestamp ? MARK.finish : MARK.start;
+        if (isPodReady(pod) && !pod.metadata.deletionTimestamp && !isAged(pod)) {
+          await this.#driver.age(pod);
+          changes++;
+        }
         if (!marks[mark]) {
           await this.#driver.annotate(pod, mark, 'true');
           changes++;
@@ -494,6 +528,13 @@ export class Replay {
     const old = own.filter(({ metadata }) => metadata.annotations?.[MARK.revision] !== newest).length;
     return template && old > 0 ? `${old} of ${own.length} pods still run an old version` : null;
   }
+}
+
+/** Whether it has been ready for so long that no `minReadySeconds` matters. */
+function isAged({ status }: KubeObject): boolean {
+  const conditions = (status?.conditions ?? []) as { type: string; lastTransitionTime: string }[];
+  const ready = conditions.find(({ type }) => type === 'Ready');
+  return ready !== undefined && Date.now() - Date.parse(ready.lastTransitionTime) > HOLD_SECONDS * 1000;
 }
 
 function without(lines: string[], others: string[]): string[] {

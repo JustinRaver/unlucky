@@ -12,6 +12,9 @@ export const MARK = {
   finish: 'unlucky.dev/may-finish',
 } as const;
 
+/** Longer than any replay, for waits that only the replay may end. */
+export const HOLD_SECONDS = 3600;
+
 /** Holds a new pod back from the scheduler, in a cluster with gates. */
 export const GATE = 'unlucky.dev/hold';
 

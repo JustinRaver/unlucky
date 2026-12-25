@@ -40,7 +40,37 @@ The output repeats these bounds in one line. [docs/MODEL.md](docs/MODEL.md) says
 
 ```
 $ node unlucky.mjs fix --allow scale-down,zone-failure --nodes 4 --zones 2 broken.yaml
-@@EXAMPLE@@
+Checked 1 service: web.
+Found 1 outage.
+"2/2 → 1/2" means: ready pods / wanted pods, before and after the step.
+
+✗ Service/web can have 0 ready pods. It takes 2 ordinary events.
+  broken.yaml:25
+
+    start  web runs on node-b, node-c and node-d
+    1      the autoscaler scales Deployment/web from 3 to 2
+           … 1 more step of the controllers
+           the ReplicaSet deletes a pod of web on node-c [web 3/2 → 2/2]
+    2      the zone of node-b and node-d fails [web 2/2 → 0/2]
+
+A fix for Deployment/web:
+  - HorizontalPodAutoscaler/web: minReplicas: 3
+  With it the same search finds no way (324 states).
+
+  Change these fields in your manifests, or save each part as FILE and run its
+  command:
+
+    # part of the object: kubectl patch horizontalpodautoscaler web --patch-file FILE
+    apiVersion: autoscaling/v2
+    kind: HorizontalPodAutoscaler
+    metadata:
+      name: web
+    spec:
+      minReplicas: 3
+
+Searched 343 states in 0.0 s: up to 2 events from {scale-down, zone-failure}; at
+most 1 failure; at most 1 drain at the same time; 4 invented nodes in 2 zones
+with unlimited room.
 ```
 
 `--help` lists all options. The exit code is 0 when nothing was found, 1 when something was found, 2 for wrong
@@ -60,15 +90,14 @@ replicas, other rollout limits, another budget, spread and affinity rules, limit
 ```
 
 Findings become annotations on the lines of the manifests, one more annotation has the bounds and the notes, and the
-job fails when there is a finding. To accept what is
-there today and fail only for something new, commit a baseline:
+job fails when there is a finding. To accept what is there today and fail only for something new, commit a baseline:
 
 ```sh
 node unlucky.mjs --nodes 5 --json k8s > unlucky-baseline.json
 ```
 
 ```yaml
-    args: --nodes 5 --baseline unlucky-baseline.json
+args: --nodes 5 --baseline unlucky-baseline.json
 ```
 
 A finding is in the baseline when the same thing goes wrong with the same object by the same kinds of events.
@@ -125,32 +154,37 @@ compares every settled state. @@CONF@@ See
 everything. @@SHORTCUTS@@
 
 **Do linters find the same?** `node bench/linters/run.mjs` gives the broken and the repaired version of the 16
-[scenarios](scenarios) to two linters. @@LINT@@
+[scenarios](scenarios) to two linters. With their default checks,
+[kube-score](https://github.com/zegl/kube-score) tells 2 of the 16 pairs apart and
+[kube-linter](https://github.com/stackrox/kube-linter) 3; with every optional check, 2 and 4. That is no surprise and no
+fault: they check single objects against good practice, which unlucky does not do, and most of these outages come from
+several objects and an order of events.
 
 Speed, `npm run bench`: a Deployment, a Service and a PodDisruptionBudget with `maxUnavailable: 1`, all default
 events, 2 events at most. "Spread over" is a hard topology spread constraint. Measured on a shared Mac under
 heavy load.
 
-| Replicas | Nodes | Spread over |     States | Seconds | States per second |  Memory | Answer           |
-| -------: | ----: | ----------- | ---------: | ------: | ----------------: | ------: | ---------------- |
-|        2 |     3 | free        |        547 |    0.07 |                8k |   81 MB | outage, 1 events |
-|        3 |     3 | free        |      1,578 |    0.05 |               31k |   79 MB | outage, 1 events |
-|        5 |     5 | free        |     14,625 |    0.22 |               68k |   89 MB | outage, 1 events |
-|        8 |     8 | free        |    216,303 |    2.29 |               94k |  158 MB | outage, 1 events |
-|       10 |    10 | free        |    244,374 |    2.34 |              104k |  194 MB | outage, 1 events |
-|        2 |     3 | zone        |        216 |    0.02 |               11k |   78 MB | outage, 2 events |
-|        3 |     3 | zone        |        623 |    0.03 |               22k |   81 MB | holds            |
-|        5 |     5 | zone        |    102,139 |    0.80 |              128k |  109 MB | holds            |
-|        8 |     8 | zone        |  1,205,963 |    9.58 |              126k |  306 MB | holds            |
-|       10 |    10 | zone        |    791,291 |    6.80 |              116k |  228 MB | holds            |
-|        2 |     3 | node        |        216 |    0.01 |               24k |   78 MB | outage, 2 events |
-|        3 |     3 | node        |        623 |    0.01 |               53k |   79 MB | holds            |
-|        5 |     5 | node        |     50,843 |    0.45 |              114k |   95 MB | outage, 2 events |
-|        8 |     8 | node        |  1,009,404 |    9.01 |              112k |  246 MB | holds            |
-|       10 |    10 | node        | 15,568,584 |  170.88 |               91k | 2468 MB | holds            |
+| Replicas | Nodes | Spread over |    States | Seconds | States per second |  Memory | Answer           |
+| -------: | ----: | ----------- | --------: | ------: | ----------------: | ------: | ---------------- |
+|        2 |     3 | free        |       437 |    0.03 |               17k |   86 MB | outage, 1 event  |
+|        3 |     3 | free        |     1,002 |    0.04 |               25k |   89 MB | outage, 1 event  |
+|        5 |     5 | free        |     3,943 |    0.11 |               34k |   96 MB | outage, 1 event  |
+|        8 |     8 | free        |    16,303 |    1.77 |                9k |  134 MB | outage, 1 event  |
+|       10 |    10 | free        |    44,373 |    1.70 |               26k |  141 MB | outage, 1 event  |
+|        2 |     3 | zone        |       216 |    0.03 |                6k |   83 MB | outage, 2 events |
+|        3 |     3 | zone        |       623 |    0.02 |               34k |   87 MB | holds            |
+|        5 |     5 | zone        |   102,139 |    0.57 |              180k |  115 MB | holds            |
+|        8 |     8 | zone        | 1,205,963 |    7.02 |              172k |  316 MB | holds            |
+|       10 |    10 | zone        |   791,291 |    4.77 |              166k |  217 MB | holds            |
+|        2 |     3 | node        |       216 |    0.02 |               13k |   83 MB | outage, 2 events |
+|        3 |     3 | node        |       623 |    0.07 |                9k |   87 MB | holds            |
+|        5 |     5 | node        |    50,843 |    0.43 |              118k |  100 MB | outage, 2 events |
+|        8 |     8 | node        | 1,009,404 |    7.37 |              137k |  259 MB | holds            |
+|       10 |    10 | node        | 6,461,074 |   61.69 |              105k | 1064 MB | unfinished       |
 
-A hard spread over ten nodes is slow, and it does not fit in the default limit of 8 million states: the command
-then ends with exit code 3. A smaller `--budget` or fewer kinds of events with `--allow` make the search smaller.
+A hard spread over ten nodes is slow: the default limit of 60 seconds of CPU time ends that search first, and the
+command says what it did not finish and ends with exit code 3. A smaller `--budget`, fewer kinds of events with
+`--allow` or a larger `--max-seconds` help.
 
 ## More
 
