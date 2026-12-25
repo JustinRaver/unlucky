@@ -182,9 +182,8 @@ export class Runner {
 
   /** Groups that hold up a drain as soon as another drained node stays closed. */
   #latentBlockers(likelyOnly: boolean): Searched[] {
-    const { model } = this.#options;
-    if (model.parallelDrains < 2 || model.drainedNodes === 'stay' || this.#searched.length < 2) return [];
-    const closing = { ...model, drainedNodes: 'stay' as const };
+    const closing = closingModel(this.#options.model);
+    if (!closing || this.#searched.length < 2) return [];
     return this.#searched.filter(({ group }) => {
       if (this.#isDone()) return false;
       const { result } = this.#search(group, likelyOnly, this.#allowance.half(), closing);
@@ -248,6 +247,32 @@ export class Runner {
     const { found, blocked, unfinished } = this.#outcome;
     return blocked.length > 0 || unfinished.length > 0 || found.some(({ ways }) => ways.length > 0);
   }
+}
+
+/** For groups that hold up a drain only next to a drained node that stays closed; `null` when there is none. */
+function closingModel(model: ModelOptions): ModelOptions | null {
+  if (model.parallelDrains < 2 || model.drainedNodes === 'stay') return null;
+  return { ...model, drainedNodes: 'stay' };
+}
+
+/** The groups that a run would search in pairs, because two drains at the same time can wait for each other. */
+export function listLatentBlockers(
+  groups: Manifests[],
+  nodes: NodeSpec[],
+  { model, placement }: SearchOptions,
+  allowance: Allowance,
+): Manifests[] {
+  const closing = closingModel(model);
+  if (!closing) return [];
+  return groups.filter((group) => {
+    const search = new GroupSearch(group, nodes, {
+      model: closing,
+      likelyOnly: placement !== 'any',
+      allowance: allowance.half(),
+    });
+    const { complete, ways } = search.run();
+    return !complete || ways.some(isStuckDrain);
+  });
 }
 
 function blamed({ stepper, state }: { stepper: Stepper; state: State }): Workload {

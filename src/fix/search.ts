@@ -1,6 +1,6 @@
 import { Allowance } from '../check/allowance.ts';
 import { completeOptions, type PartialOptions, type SearchOptions } from '../check/options.ts';
-import { listBlocked, namesOf, Runner } from '../check/run.ts';
+import { listBlocked, listLatentBlockers, namesOf, Runner } from '../check/run.ts';
 import type { Way } from '../check/ways.ts';
 import { chooseScope, without } from '../check/scope.ts';
 import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
@@ -81,6 +81,13 @@ interface Choice {
   judgement: Judgement | null;
 }
 
+interface Others {
+  /** Workloads with a fix still to come. */
+  later: ReadonlySet<string>;
+  /** Workloads that break and have no fix yet, so that they can hold up any drain. */
+  open: ReadonlySet<string>;
+}
+
 class FixFinder {
   readonly #nodes: NodeSpec[];
   readonly #options: SearchOptions;
@@ -88,6 +95,7 @@ class FixFinder {
   readonly #crowded: Manifests[] = [];
   /** Workloads that cannot start without a fix. A change of another workload can make room for them. */
   #blocked: ReadonlySet<string> = new Set();
+  readonly #latent: { input: Manifests; isLatent: boolean }[] = [];
   readonly #running = new WeakMap<Manifests, Manifests>();
 
   constructor(nodes: NodeSpec[], options: SearchOptions, allowance: Allowance) {
@@ -131,12 +139,18 @@ class FixFinder {
           known.fix.workloads = namesOf(this.#select(current, known.ids));
           continue;
         }
+        const open = openGroups(groups, choices);
         const later = new Set(mayLeaveOpen ? groups.slice(index + 1).flatMap((other) => [...other]) : []);
-        const choice = this.#fixGroup(ids, current, later, hopeless.has(ids));
+        const choice = this.#fixGroup(ids, current, { later, open }, hopeless.has(ids));
         current = choice.changed;
         choices.push(choice);
       }
-      const failed = choices.filter((choice) => !this.#holdsAtTheEnd(choice, original, current));
+      const open = openGroups(groups, choices);
+      const failed = choices.filter(
+        (choice) =>
+          !this.#holdsAtTheEnd(choice, original, current) ||
+          (choice.judgement && !this.#drainsEnd(choice.ids, current, open)),
+      );
       if (failed.length === 0) {
         for (const choice of choices) choice.fix.needs = this.#needsOf(choice, original, groups);
         return choices.map(({ fix }) => fix);
@@ -205,13 +219,7 @@ class FixFinder {
     );
   }
 
-  /** `later` are workloads with a fix still to come. */
-  #fixGroup(
-    ids: ReadonlySet<string>,
-    current: Manifests,
-    later: ReadonlySet<string>,
-    isHopeless: boolean,
-  ): Choice {
+  #fixGroup(ids: ReadonlySet<string>, current: Manifests, others: Others, isHopeless: boolean): Choice {
     const group = this.#select(current, ids);
     const workloads = namesOf(group);
     let tried = 0;
@@ -227,7 +235,7 @@ class FixFinder {
     for (const changes of combinations(listCandidates(group, current))) {
       if (!this.#hasAllowance()) return fallback ?? nothing(false);
       const changed = applyAll(changes, current);
-      const judgement = this.#judgeChange(current, changed, ids, later, fallback !== null);
+      const judgement = this.#judgeChange(current, changed, ids, others, fallback !== null);
       const isLikelyOnly = judgement.verdict === 'only-likely';
       if (judgement.verdict === 'holds' || (isLikelyOnly && !fallback)) {
         const choice = {
@@ -267,6 +275,18 @@ class FixFinder {
     current: Manifests,
     changed: Manifests,
     ids: ReadonlySet<string>,
+    { later, open }: Others,
+    onlyBetter: boolean,
+  ): Judgement {
+    const judgement = this.#judgeAround(current, changed, ids, later, onlyBetter);
+    if (!isGood(judgement.verdict) || this.#drainsEnd(ids, changed, open)) return judgement;
+    return { ...judgement, verdict: 'broken' };
+  }
+
+  #judgeAround(
+    current: Manifests,
+    changed: Manifests,
+    ids: ReadonlySet<string>,
     later: ReadonlySet<string>,
     onlyBetter: boolean,
   ): Judgement {
@@ -286,6 +306,41 @@ class FixFinder {
     const judgement = this.#judgeWithRollout(old, changed, this.#allowance.part(TOGETHER_SHARE));
     if (judgement.verdict === 'crowded') this.#crowded.push(changed);
     return judgement;
+  }
+
+  /**
+   * Whether two drains at the same time cannot wait for each other: one for these workloads, one for another group that
+   * needs no fix or has one. Such groups have nothing else in common, so `#around` leaves them out.
+   */
+  #drainsEnd(ids: ReadonlySet<string>, input: Manifests, open: ReadonlySet<string>): boolean {
+    if (this.#options.model.parallelDrains < 2) return true;
+    const manifests = this.#withoutBlocked(input);
+    const groups = splitGroups(manifests, this.#nodes, this.#options.model);
+    const isOwn = (group: Manifests) => [...idsOf(group)].some((id) => ids.has(id));
+    const own = groups.filter(isOwn);
+    if (!own.some((group) => this.#isLatentBlocker(group))) return true;
+    const others = groups.filter(
+      (group) =>
+        !isOwn(group) && ![...idsOf(group)].some((id) => open.has(id)) && this.#isLatentBlocker(group),
+    );
+    // More than two drains can form longer circles.
+    const sets =
+      this.#options.model.parallelDrains > 2 && others.length > 0 ? [others] : others.map((one) => [one]);
+    // A run looks for such drains only with the likely placements, unless it takes all from the start.
+    const placement = this.#options.placement === 'any' ? 'any' : 'likely';
+    return sets.every((set) => {
+      const members = new Set([...own, ...set].flatMap((group) => [...idsOf(group)]));
+      const { verdict } = this.#judge(this.#select(manifests, members), { ...this.#options, placement });
+      return isGood(verdict);
+    });
+  }
+
+  #isLatentBlocker(group: Manifests): boolean {
+    const known = this.#latent.find(({ input }) => isSameInput(input, group));
+    if (known) return known.isLatent;
+    const isLatent = listLatentBlockers([group], this.#nodes, this.#options, this.#allowance).length > 0;
+    this.#latent.push({ input: group, isLatent });
+    return isLatent;
   }
 
   /** The workloads together with all that can influence them, as a search of these manifests would find them. */
@@ -348,6 +403,11 @@ class FixFinder {
     if (found.some(({ ways }) => ways.length > 0)) return say('only-likely');
     return say(unfinished.length > 0 ? 'unknown' : 'holds');
   }
+}
+
+function openGroups(groups: ReadonlySet<string>[], choices: Choice[]): ReadonlySet<string> {
+  const fixed = new Set(choices.flatMap(({ ids, judgement }) => (judgement ? [...ids] : [])));
+  return new Set(groups.flatMap((group) => [...group].filter((id) => !fixed.has(id))));
 }
 
 function applyAll(changes: Candidate[], manifests: Manifests): Manifests {
