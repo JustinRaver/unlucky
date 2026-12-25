@@ -139,6 +139,11 @@ export function clusterConfig(gated: boolean): string {
       }),
       patch('kube-controller-manager', {
         'node-monitor-period': '1s',
+        // By default a zone gets the taint for one dead node every 10 seconds, and all nodes without a zone share one.
+        'node-eviction-rate': '1000',
+        // Cases that share a cluster share the nodes without a zone, too. When 3 of those and 55 % of them are dead, the
+        // controller would stop all evictions there for ever: node_lifecycle_controller.go ComputeZoneState
+        ...(gated ? {} : { 'unhealthy-zone-threshold': '2' }),
         'node-monitor-grace-period': `${SILENCE_SECONDS}s`,
         'horizontal-pod-autoscaler-sync-period': '1s',
         // A pod that is overdue on a dead machine leaves the usage of a quota only at the next full sync.

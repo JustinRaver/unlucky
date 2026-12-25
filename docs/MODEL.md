@@ -120,7 +120,10 @@ unlucky prints a note for each field in your manifests that it does not know. By
 - the map `disruptedPods` in the status of a budget: an eviction and the deletion are one step;
 - the pause of the node controller when it loses a large part of a zone: if in a small cluster at least 3 nodes and
   55 % of a zone are gone but not all, Kubernetes stops to evict pods. The model evicts them anyway. That needs
-  three failures of single nodes, so `--failures 3`. The pause when no node at all is ready is modelled.
+  three failures of single nodes, so `--failures 3`. The pause when no node at all is ready is modelled. The comparison
+  below switches the first pause off, because its cases share a cluster;
+- the pace of the node controller: it gives up one dead node of a zone every 10 seconds, the model all at once. The
+  comparison and the replay raise this rate.
 
 ## Comparison with a real control plane
 
@@ -140,7 +143,10 @@ The comparison counts a case here only when everything that the difference canno
   budgets. The comparison leaves out the status of such budgets; the eviction API refuses these pods anyway.
 - **A budget does not notice a new size without new pods.** The disruption controller watches pods, not the size
   of a workload. When a new size changes no pod at once, for example because a quota refuses the new pods or
-  because the pod that has to go is already stopping on a dead node, the status stays as it was.
+  because the pod that has to go is already stopping on a dead node, the status stays as it was
+  ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/disruption/disruption.go)). A drain
+  that waits for this budget goes on waiting until one of its pods changes, while the model lets it go on. The
+  comparison repeats the event in the model with a budget that sleeps until then, and accepts exactly those states.
 - **A quota can let in one pod too many.** The quota controller adds up the pods in its cache. When that misses
   a pod that has just been created, it writes a usage that is too low
   ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/resourcequota/resource_quota_controller.go)).
