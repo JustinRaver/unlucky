@@ -3,16 +3,18 @@ import type { SourceFile } from '../manifest/parse.ts';
 import { NodeFlag, Phase, type State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
-import { Narrator } from '../report/words.ts';
+import type { ModelService, ModelWorkload } from '../model/world.ts';
+import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { Driver, observe } from './driver.ts';
-import { clusterNode, clusterObjects, versionMarks } from './objects.ts';
+import { clusterNode, clusterObjects, relaxPod, versionMarks } from './objects.ts';
 import {
   isPodReady,
   lineOfClusterPod,
   lineOfModelPod,
+  type Observed,
   sameSnapshot,
   snapshotOfCluster,
   snapshotOfModel,
@@ -92,7 +94,7 @@ export class Replay {
   async #start(state: State): Promise<void> {
     const { api } = this.#cluster;
     const { world, codec } = this.#stepper;
-    for (const node of world.nodes) await api.create(clusterNode(node));
+    for (const node of world.nodes) await api.create(clusterNode(node, world.resourceNames));
     await this.#driver.untilQuiet();
     const existing = new Set((await api.list('Namespace')).map(({ metadata }) => metadata.name));
     for (const name of this.#namespaces) {
@@ -106,7 +108,7 @@ export class Replay {
       if (object.kind === 'Namespace' || object.kind === 'Node') continue;
       // The replay sets the size itself where the autoscaler would do it at a time of its own.
       if (object.kind === 'HorizontalPodAutoscaler') continue;
-      if (object.kind === 'PriorityClass') {
+      if (object.kind === 'PriorityClass' || object.kind === 'RuntimeClass') {
         await api.create(object);
         continue;
       }
@@ -117,11 +119,13 @@ export class Replay {
       );
       if (!workload && ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Pod'].includes(object.kind!))
         continue;
-      if (workload && 'replicas' in object.spec!) {
-        object.spec.replicas = new Narrator(this.#stepper).wantedReplicas(state, workload);
-      }
-      if (workload?.autoscaler)
+      if (workload && ('replicas' in object.spec! || workload.autoscaler)) {
         object.spec!.replicas = new Narrator(this.#stepper).wantedReplicas(state, workload);
+      }
+      if (workload) {
+        const pod = (object.kind === 'Pod' ? object : object.spec!.template) as KubeObject;
+        relaxPod(pod.spec!, workload.spec.template, world.nodes);
+      }
       await api.create(object, namespace);
     }
     if (own.size === 0) return;
@@ -342,6 +346,7 @@ export class Replay {
     const isDown = (node: number) => (last.head[codec.layout.node + node]! & NodeFlag.Down) !== 0;
     if (property.kind === 'outage') {
       const service = world.services[property.service]!;
+      if (service.spec.standsFor) return this.#endingWithoutService(service, isDown);
       const slices = await this.#cluster.api.list('EndpointSlice', service.spec.namespace);
       const dead = new Set(world.nodes.filter((_, node) => isDown(node)).map(({ name }) => name));
       const ready = slices
@@ -372,6 +377,32 @@ export class Replay {
         : `${spec.kind}/${spec.name} recovered`,
       reproduced: problem !== null,
     };
+  }
+
+  /** Without a Service there are no endpoints, so the ready pods of the workload count. */
+  async #endingWithoutService({ spec, minReady }: ModelService, isDown: (node: number) => boolean) {
+    const { world } = this.#stepper;
+    const workload = world.workloads.find(
+      ({ spec: own }) =>
+        own.kind === spec.standsFor && own.name === spec.name && own.namespace === spec.namespace,
+    )!;
+    const nodes = new Set(world.nodes.filter((_, node) => !isDown(node)).map(({ name }) => name));
+    const observed = observe(await this.#driver.untilQuiet(), this.#namespaces);
+    const ready = this.#podsOf(workload, observed).filter(
+      (pod) => isPodReady(pod) && !pod.metadata.deletionTimestamp && nodes.has(String(pod.spec?.nodeName)),
+    ).length;
+    return {
+      ending: `${spec.standsFor}/${spec.name} has ${count(ready, 'ready pod')} on machines that run`,
+      reproduced: ready < minReady,
+    };
+  }
+
+  #podsOf({ spec }: ModelWorkload, observed: Observed): KubeObject[] {
+    return observed.pods.filter((pod) => {
+      const line = lineOfClusterPod(this.#stepper.world, observed, pod) ?? '';
+      const prefix = `pod ${spec.kind}/${spec.name}`;
+      return line.startsWith(prefix) && /^(-\d+)? version /.test(line.slice(prefix.length));
+    });
   }
 
   /** Opens all gates until nothing moves any more. */
@@ -407,11 +438,7 @@ export class Replay {
     const workload = world.workloads[index]!;
     const everything = await this.#driver.untilQuiet();
     const observed = observe(everything, new Set([workload.spec.namespace]));
-    const prefix = `${workload.spec.kind}/${workload.spec.name}`;
-    const own = observed.pods.filter((pod) => {
-      const line = lineOfClusterPod(world, observed, pod) ?? '';
-      return new RegExp(`^pod ${prefix}(-\\d+)? `).test(line);
-    });
+    const own = this.#podsOf(workload, observed);
     const ready = own.filter((pod) => isPodReady(pod) && !pod.metadata.deletionTimestamp).length;
     const last = this.#way.trace.steps.at(-1)?.after ?? this.#way.trace.start;
     const wanted = new Narrator(this.#stepper).wantedReplicas(last, workload);

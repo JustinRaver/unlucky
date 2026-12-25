@@ -244,7 +244,7 @@ function isSameWorkload({ kind, namespace, name }: Workload, service: Service): 
   return kind === service.standsFor && namespace === service.namespace && name === service.name;
 }
 
-function countEach(values: Int16Array): number[] {
+export function countEach(values: Int16Array): number[] {
   const amounts: number[] = [];
   for (const value of values) amounts[value] = (amounts[value] ?? 0) + 1;
   return amounts;

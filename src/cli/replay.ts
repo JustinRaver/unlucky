@@ -8,28 +8,55 @@ import { headline } from '../report/text.ts';
 import type { Finding } from '../report/types.ts';
 import type { Input } from './input.ts';
 
+const SIGNALS = { SIGINT: 130, SIGTERM: 143 } as const;
+
+const print = (text: string) => process.stdout.write(`${text}\n`);
+
 /** Repeats every finding on a control plane of its own. Returns the exit code. */
-export async function replayAll({ files, manifests, nodes }: Input, options: SearchOptions): Promise<number> {
-  const found: { finding: Finding; way: Way }[] = [];
-  const report = check(manifests, nodes, options, {
-    now: () => performance.now(),
-    onFinding: (finding, way) => found.push({ finding, way }),
-  });
-  const print = (text: string) => process.stdout.write(`${text}\n`);
-  if (found.length === 0) {
-    print(
-      report.findings.length > 0
-        ? headline(report.findings[0]!)
-        : 'There is nothing to replay: the search found no way.',
-    );
-    return report.findings.length > 0 ? 1 : 0;
-  }
+export async function replayAll(input: Input, options: SearchOptions): Promise<number> {
   if (options.model.races) {
     throw new InputError('replay cannot force races between controllers; leave out --races');
   }
+  let isStopped = false;
+  const stopped = new Promise<number>((resolve) => {
+    for (const [signal, code] of Object.entries(SIGNALS)) {
+      process.once(signal, () => {
+        isStopped = true;
+        process.stderr.write(`unlucky: ${signal}, removing the control plane\n`);
+        void KwokCluster.stopAll().then(() => resolve(code));
+      });
+    }
+  });
+  // When its cluster goes away, the replay fails; only the signal decides how the command ends then.
+  const work = replayEach(input, options).catch((error: unknown) => {
+    if (isStopped) return stopped;
+    throw error;
+  });
+  return Promise.race([work, stopped]);
+}
+
+async function replayEach({ files, manifests, nodes }: Input, options: SearchOptions): Promise<number> {
+  const ways = new Map<Finding, Way>();
+  const { findings } = check(manifests, nodes, options, {
+    onFinding: (finding, way) => ways.set(finding, way),
+  });
+  if (findings.length === 0) {
+    print('There is nothing to replay: the search found no way.');
+    return 0;
+  }
+  if (ways.size > 0) {
+    await KwokCluster.prepare(() => print('Downloading the control plane, an image of about 600 MB …'));
+  }
   let differs = false;
-  for (const [index, { finding, way }] of found.entries()) {
+  let isBroken = false;
+  for (const [index, finding] of findings.entries()) {
+    isBroken ||= finding.unlikely === null;
     print(`${headline(finding)}\n`);
+    const way = ways.get(finding);
+    if (!way) {
+      print('  Not replayed: the workload never starts, so there are no events to repeat.\n');
+      continue;
+    }
     if (!way.confirmed) {
       print('  Not replayed: the search could not repeat this way on the full cluster.\n');
       continue;
@@ -52,5 +79,5 @@ export async function replayAll({ files, manifests, nodes }: Input, options: Sea
       await cluster.stop();
     }
   }
-  return differs ? 4 : 1;
+  return differs ? 4 : isBroken ? 1 : 0;
 }

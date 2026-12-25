@@ -179,7 +179,15 @@ export class Driver {
   async completeDrain(node: string, next: ModelOptions['drainedNodes']): Promise<void> {
     this.drains.delete(node);
     if (next === 'return') await this.cordon(node, false);
-    if (next === 'leave') await this.#cluster.api.request('DELETE', `/api/v1/nodes/${node}`);
+    if (next !== 'leave') return;
+    const { api } = this.#cluster;
+    const { pods } = await this.read();
+    await api.request('DELETE', `/api/v1/nodes/${node}`);
+    // The garbage collector of pods does the same, but only after a fixed wait of 40 seconds: pod_gc_controller.go
+    for (const { metadata } of podsOn(node, pods)) {
+      const path = api.path('Pod', metadata.namespace!, metadata.name);
+      await api.request('DELETE', path, { gracePeriodSeconds: 0 });
+    }
   }
 
   async uncordon(node: string): Promise<void> {

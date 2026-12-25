@@ -30,6 +30,8 @@ const PLURALS: Record<string, string> = {
   Pod: '/api/v1/%/pods',
   Service: '/api/v1/%/services',
   ResourceQuota: '/api/v1/%/resourcequotas',
+  LimitRange: '/api/v1/%/limitranges',
+  RuntimeClass: '/apis/node.k8s.io/v1/runtimeclasses',
   ServiceAccount: '/api/v1/%/serviceaccounts',
   EndpointSlice: '/apis/discovery.k8s.io/v1/%/endpointslices',
   PodDisruptionBudget: '/apis/policy/v1/%/poddisruptionbudgets',

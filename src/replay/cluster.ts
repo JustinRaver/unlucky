@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { InputError } from '../manifest/errors.ts';
 import { KubeApi } from './api.ts';
 import { clusterConfig, SCHEDULER_CONFIG } from './stages.ts';
 
@@ -44,58 +45,83 @@ export interface Activity {
 
 /** A real etcd, API server, controller manager and scheduler in one container; kwok plays the kubelets. */
 export class KwokCluster {
-  readonly name: string;
-  readonly api: KubeApi;
-  readonly #ports: Record<keyof typeof PORTS, number>;
-  readonly #folder: string;
+  /** Everything that `stopAll` has to remove. */
+  static readonly #open = new Set<KwokCluster>();
+  static #isClosed = false;
 
-  private constructor(name: string, folder: string, ports: Record<keyof typeof PORTS, number>) {
+  readonly name: string;
+  readonly #folder: string;
+  #container: Promise<unknown> = Promise.resolve();
+  #ports: Record<keyof typeof PORTS, number> | null = null;
+  #api: KubeApi | null = null;
+
+  private constructor(name: string, folder: string) {
     this.name = name;
     this.#folder = folder;
-    this.#ports = ports;
-    this.api = new KubeApi(`http://127.0.0.1:${ports.api}`);
+  }
+
+  /** Makes sure that Docker runs and has the image. */
+  static async prepare(onDownload: () => void = () => {}): Promise<void> {
+    try {
+      await docker('image', 'inspect', '--format', '{{.Id}}', KWOK_IMAGE);
+      return;
+    } catch (error) {
+      if (!/no such image/i.test((error as Error).message)) throw error;
+    }
+    onDownload();
+    await docker('pull', '--quiet', KWOK_IMAGE);
   }
 
   static async start(name: string, gated: boolean): Promise<KwokCluster> {
-    const folder = await mkdtemp(join(tmpdir(), 'unlucky-'));
-    await writeFile(join(folder, 'kwok.yaml'), clusterConfig(gated));
-    await writeFile(join(folder, 'scheduler.yaml'), SCHEDULER_CONFIG);
-    const publish = Object.values(PORTS).flatMap((port) => ['--publish', `127.0.0.1::${port}`]);
-    const mount = `${folder}:/etc/unlucky:ro`;
+    if (KwokCluster.#isClosed) throw new Error('the replay was stopped');
+    const cluster = new KwokCluster(name, await mkdtemp(join(tmpdir(), 'unlucky-')));
+    KwokCluster.#open.add(cluster);
     try {
-      await docker(
-        'run',
-        '--detach',
-        '--name',
-        name,
-        '--volume',
-        mount,
-        ...publish,
-        KWOK_IMAGE,
-        '--config=/etc/unlucky/kwok.yaml',
-      );
-    } catch (error) {
-      await rm(folder, { recursive: true });
-      throw error;
-    }
-    try {
-      const ports = {
-        api: await publishedPort(name, PORTS.api),
-        scheduler: await publishedPort(name, PORTS.scheduler),
-        controllers: await publishedPort(name, PORTS.controllers),
-      };
-      const cluster = new KwokCluster(name, folder, ports);
-      await cluster.#untilReady();
+      await cluster.#start(gated);
       return cluster;
     } catch (error) {
-      await docker('rm', '--force', name);
-      await rm(folder, { recursive: true });
+      await cluster.stop();
       throw error;
     }
   }
 
+  /** For a process that has to end now. No cluster can start after this. */
+  static async stopAll(): Promise<void> {
+    KwokCluster.#isClosed = true;
+    await Promise.all([...KwokCluster.#open].map((cluster) => cluster.stop()));
+  }
+
+  get api(): KubeApi {
+    if (!this.#api) throw new Error(`the control plane in ${this.name} has not started`);
+    return this.#api;
+  }
+
+  async #start(gated: boolean): Promise<void> {
+    await writeFile(join(this.#folder, 'kwok.yaml'), clusterConfig(gated));
+    await writeFile(join(this.#folder, 'scheduler.yaml'), SCHEDULER_CONFIG);
+    const publish = Object.values(PORTS).flatMap((port) => ['--publish', `127.0.0.1::${port}`]);
+    const mount = ['--volume', `${this.#folder}:/etc/unlucky:ro`];
+    this.#container = docker(
+      ...['run', '--detach', '--name', this.name, ...mount, ...publish, KWOK_IMAGE],
+      '--config=/etc/unlucky/kwok.yaml',
+    );
+    await this.#container;
+    this.#ports = {
+      api: await publishedPort(this.name, PORTS.api),
+      scheduler: await publishedPort(this.name, PORTS.scheduler),
+      controllers: await publishedPort(this.name, PORTS.controllers),
+    };
+    this.#api = new KubeApi(`http://127.0.0.1:${this.#ports.api}`);
+    await this.#untilReady();
+  }
+
   async stop(): Promise<void> {
-    await docker('rm', '--force', this.name);
+    if (!KwokCluster.#open.delete(this)) return;
+    // A container that Docker is still about to create could not be removed yet.
+    await this.#container.catch(() => {});
+    await docker('rm', '--force', '--volumes', this.name).catch((error: Error) => {
+      if (!/no such container/i.test(error.message)) throw error;
+    });
     await rm(this.#folder, { recursive: true });
   }
 
@@ -105,8 +131,8 @@ export class KwokCluster {
 
   async activity(): Promise<Activity> {
     const [controllers, scheduler] = await Promise.all([
-      metrics(this.#ports.controllers),
-      metrics(this.#ports.scheduler),
+      metrics(this.#ports!.controllers),
+      metrics(this.#ports!.scheduler),
     ]);
     let open = 0;
     let total = 0;
@@ -128,7 +154,7 @@ export class KwokCluster {
 
   /** How often the scheduler looked again at pods for which no event had given it a reason to. */
   async schedulerRetries(): Promise<number> {
-    return (await metrics(this.#ports.scheduler))
+    return (await metrics(this.#ports!.scheduler))
       .filter(
         ({ name, labels }) =>
           name === 'scheduler_queue_incoming_pods_total' && labels.event === 'UnschedulableTimeout',
@@ -169,8 +195,14 @@ async function docker(...args: string[]): Promise<string> {
     return (await run('docker', args, { maxBuffer: 1 << 28 })).stdout;
   } catch (error) {
     const { stderr, message, code } = error as Error & { stderr?: string; code?: string };
-    if (code === 'ENOENT')
-      throw new Error('docker is not installed; the replay runs its control plane in a container');
+    if (code === 'ENOENT') {
+      throw new InputError('docker is not installed; the replay runs its control plane in a container');
+    }
+    if (/cannot connect to the docker daemon|docker daemon (is not )?running/i.test(stderr ?? '')) {
+      throw new InputError(
+        'the Docker daemon does not run; the replay runs its control plane in a container',
+      );
+    }
     throw new Error(`docker ${args[0]} failed: ${stderr?.trim() || message}`);
   }
 }

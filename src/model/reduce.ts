@@ -1,5 +1,5 @@
 import type { NodeSpec } from '../manifest/types.ts';
-import type { World } from './world.ts';
+import { countEach, type World } from './world.ts';
 
 /** Marks a node of a reduced cluster that stands for all nodes of one kind that no event has touched. */
 export interface Pool {
@@ -31,9 +31,13 @@ export function reduceCluster(world: World): ReducedCluster | null {
   const { nodeClass } = world.symmetry;
   // Nodes of several zones form one pool only when a single failure is all that can happen, because the model
   // treats the members of such a pool as one group that comes back together, and only when all nodes of the
-  // cluster are equal, because the failure of a zone hits its nodes of every kind.
+  // cluster are equal, because the failure of a zone hits its nodes of every kind. The holder is always open for
+  // new pods, so a node has to be left after a zone failure and an event on another node for each other event.
   const oneGroup =
-    !world.constrainedPlacement && world.options.failureBudget < 2 && new Set(nodeClass).size === 1;
+    !world.constrainedPlacement &&
+    world.options.failureBudget < 2 &&
+    new Set(nodeClass).size === 1 &&
+    world.nodes.length - Math.max(...countEach(world.zoneOfNode)) >= budget;
   const blocks = oneGroup ? [world.symmetry.blocks.flat()] : world.symmetry.blocks;
   const nodes: NodeSpec[] = [];
   const pools: Pool[] = [];
