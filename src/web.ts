@@ -1,12 +1,17 @@
 import type { PartialOptions } from './check/options.ts';
+import { applyPatch } from './fix/apply.ts';
 import { findFixes } from './fix/search.ts';
 import { chooseNodes, type ClusterChoice } from './manifest/cluster.ts';
 import { parseManifests } from './manifest/parse.ts';
+import type { Manifests } from './manifest/types.ts';
 import { check } from './report/build.ts';
+import { drawWay, type Picture } from './report/picture.ts';
 import { renderText, type TextOptions } from './report/text.ts';
-import type { Report } from './report/types.ts';
+import type { Finding, ObjectRef, Report } from './report/types.ts';
 
 export { InputError } from './manifest/errors.ts';
+export { applyPatch };
+export type { Picture };
 
 export interface AnalyseOptions extends Omit<ClusterChoice, 'cluster'>, PartialOptions {
   /** The text of a cluster file, as for `--cluster`. */
@@ -21,6 +26,10 @@ export interface Analysis {
   report: Report;
   /** What the command line prints. */
   text: string;
+  /** For each finding: the cluster at the start and after each step of its trace. */
+  pictures: Picture[][];
+  /** Where the objects are that the sentences name. */
+  objects: ObjectRef[];
 }
 
 /** The whole tool in one call, for a page in a browser. Throws an `InputError` when the YAML is wrong. */
@@ -29,7 +38,26 @@ export function analyse(yamlText: string, options: AnalyseOptions = {}): Analysi
   const manifests = parseManifests([{ name: 'manifests', text: yamlText }]);
   const file = cluster === undefined ? null : { name: 'cluster', text: cluster };
   const chosen = chooseNodes(manifests.nodes, { cluster: file, nodes, zones, cpu, memory });
-  const report = check(manifests, chosen, search);
+  const pictures = new Map<Finding, Picture[]>();
+  const report = check(manifests, chosen, search, {
+    onFinding: (finding, way) => pictures.set(finding, drawWay(way)),
+  });
   if (fix && report.findings.length > 0) report.fixes = findFixes(manifests, chosen, search);
-  return { report, text: renderText(report, { color: false, verbose: false, all: false, ...print }) };
+  return {
+    report,
+    text: renderText(report, { color: false, verbose: false, all: false, ...print }),
+    pictures: report.findings.map((finding) => pictures.get(finding) ?? []),
+    objects: listObjects(manifests),
+  };
+}
+
+function listObjects({ workloads, services, budgets, autoscalers }: Manifests): ObjectRef[] {
+  const withKind = (kind: string, objects: Omit<ObjectRef, 'kind'>[]) =>
+    objects.map(({ namespace, name, source, line }) => ({ kind, namespace, name, source, line }));
+  return [
+    ...workloads.flatMap((workload) => withKind(workload.kind, [workload])),
+    ...withKind('Service', services),
+    ...withKind('PodDisruptionBudget', budgets),
+    ...withKind('HorizontalPodAutoscaler', autoscalers),
+  ];
 }

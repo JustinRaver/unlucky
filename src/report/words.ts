@@ -26,6 +26,13 @@ const AFTER_DRAIN = {
   leave: ' and somebody deletes the node',
 };
 
+/** How many pods of a service are ready, and how many its workloads want. */
+export interface Readiness {
+  service: string;
+  ready: number;
+  wanted: number;
+}
+
 /** Turns steps of the model into sentences. */
 export class Narrator {
   readonly #stepper: Stepper;
@@ -69,20 +76,19 @@ export class Narrator {
       : `a pod of ${spec.name} (version ${kind.revision + 1})`;
   }
 
+  readiness(state: State): Readiness[] {
+    return this.#stepper.world.services.map((service) => ({
+      service: service.spec.name,
+      ready: readyEndpoints(this.#stepper, state, service),
+      wanted: this.#wantedPods(state, service),
+    }));
+  }
+
   #effects(before: State, after: State): StoryStep['effects'] {
-    return this.#stepper.world.services.flatMap((service) => {
-      const from = readyEndpoints(this.#stepper, before, service);
-      const to = readyEndpoints(this.#stepper, after, service);
-      if (from === to) return [];
-      return [
-        {
-          service: service.spec.name,
-          before: from,
-          wantedBefore: this.#wantedPods(before, service),
-          after: to,
-          wantedAfter: this.#wantedPods(after, service),
-        },
-      ];
+    const now = this.readiness(after);
+    return this.readiness(before).flatMap(({ service, ready, wanted }, index) => {
+      const { ready: to, wanted: wantedAfter } = now[index]!;
+      return ready === to ? [] : [{ service, before: ready, wantedBefore: wanted, after: to, wantedAfter }];
     });
   }
 
