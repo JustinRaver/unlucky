@@ -64,13 +64,16 @@ class FixFinder {
     const first = new Runner(this.#nodes, this.#options, this.#allowance).run(manifests);
     // No small change makes room for a workload that cannot start.
     const startable = first.blocked.reduce((rest, { workload }) => without(rest, workload), manifests);
-    return splitGroups(startable, this.#nodes, this.#options.model).flatMap((group) => {
-      const broken = first.found.some(
+    const isBroken = (group: Manifests) =>
+      first.found.some(
         ({ search, ways, blockedDrain }) =>
           !blockedDrain && ways.length > 0 && search.names.some((name) => namesOf(group).includes(name)),
       );
-      return broken ? [this.#fixGroup(group, manifests)] : [];
-    });
+    const broken = splitGroups(startable, this.#nodes, this.#options.model).filter(isBroken);
+    const deadlocks = first.found.flatMap(({ deadlock }) =>
+      deadlock && !isBroken(deadlock) ? [deadlock] : [],
+    );
+    return [...broken, ...deadlocks].map((group) => this.#fixGroup(group, manifests));
   }
 
   #fixGroup(group: Manifests, all: Manifests): Fix {

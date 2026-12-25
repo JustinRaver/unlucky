@@ -56,11 +56,14 @@ const kubeLinter = (extra) => (text) =>
       [K8sObject.GroupVersionKind.Kind, K8sObject.Name, Check, Diagnostic.Message].join(' '),
   );
 
+// The order of keys says nothing about availability, and the check of the schema needs a network.
+const EVERY_CHECK = ['--add-all-built-in', '--exclude', 'sorted-keys,schema-validation'];
+
 const TOOLS = {
   'kube-score': kubeScore([]),
   'kube-score, all checks': kubeScore(optional),
   'kube-linter': kubeLinter([]),
-  'kube-linter, all checks': kubeLinter(['--add-all-built-in']),
+  'kube-linter, all checks': kubeLinter(EVERY_CHECK),
 };
 
 const scenarios = readdirSync(ROOT);

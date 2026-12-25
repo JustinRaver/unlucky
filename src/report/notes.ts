@@ -13,7 +13,8 @@ export function renderNotes(
   const seen = new Map<string, string[]>();
   for (const { object, namespace, path, reason, source } of notes) {
     const name = hasNamespaces || source === 'cluster' ? `${object} in ${namespace}` : object;
-    seen.set(`${path}: ${reason}`, [...(seen.get(`${path}: ${reason}`) ?? []), name]);
+    const text = path ? `${path}: ${reason}` : reason;
+    seen.set(text, [...(seen.get(text) ?? []), name]);
   }
   if (seen.size > 0) lines.push({ text: 'Notes on what the result does not cover:', indent: 0 });
   for (const [text, objects] of seen) lines.push({ text: `${text} (${few(objects)})`, indent: 2 });
