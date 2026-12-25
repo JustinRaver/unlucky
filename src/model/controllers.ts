@@ -196,7 +196,7 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
       rules.allowedNodes[node] === 1 &&
       (stepper.flags(node) & NodeFlag.Gone) === 0 &&
       (rules.toleratesUnreachable || (stepper.flags(node) & NodeFlag.Detected) === 0);
-    return { eligible, pods: [], terminating: false };
+    return { eligible, isLeft: rules.keepsPods[node] === 0, pods: [], terminating: false };
   });
   for (let i = 0; i < current.count; i++) {
     const pod = current.pods[i]!;
@@ -210,8 +210,8 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
       codes[codec.node(pod)] = pod;
     }
   }
-  const scheduled = nodes.filter((node) => node.eligible || node.pods.length > 0).length;
-  const limit = Math.max(1, scaledValue(workload.spec.maxUnavailable, scheduled, 'up'));
+  const wanted = nodes.filter(({ eligible }) => eligible).length;
+  const limit = Math.max(Math.min(1, wanted), scaledValue(workload.spec.maxUnavailable, wanted, 'up'));
   const actions = syncDaemonSet(nodes, target, limit, workload.spec.strategy === 'OnDelete');
   const room = stepper.quotaRoom(current, workload);
   const phase = world.constrainedPlacement ? Phase.Unscheduled : Phase.Bound;

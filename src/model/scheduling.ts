@@ -45,6 +45,8 @@ export interface SpreadRule {
 export interface SchedulingRules {
   /** 1 for each node that node selector, node affinity and permanent taints allow. */
   allowedNodes: Uint8Array;
+  /** 1 for each node on which a DaemonSet lets its pods go on: a taint with NoSchedule keeps only new ones away. */
+  keepsPods: Uint8Array;
   toleratesUnschedulable: boolean;
   toleratesUnreachable: boolean;
   /** Pods that may not be in the same domain as this one, from the terms of either side. */
@@ -175,6 +177,13 @@ export function compileScheduling(
             (isPinned
               ? node.name === template.nodeName && toleratesTaints(template, node, ['NoExecute'])
               : toleratesTaints(template, node, HARD_EFFECTS)),
+        ),
+      ),
+      keepsPods: Uint8Array.from(nodes, (node, n) =>
+        Number(
+          nodeAllowed[n]! &&
+            (!isPinned || node.name === template.nodeName) &&
+            toleratesTaints(template, node, ['NoExecute']),
         ),
       ),
       // A pod with a fixed node name never passes through the scheduler. The kubelet of the node checks the room, the

@@ -1,8 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { SourceFile } from '../manifest/parse.ts';
 import { type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { type ModelWorkload, realKind, type World } from '../model/world.ts';
-import type { KubeObject } from './api.ts';
+import type { KubeApi, KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Driver } from './driver.ts';
 import { changedSpec, clusterObjects, relaxPod } from './objects.ts';
@@ -14,6 +15,7 @@ export const WORKLOAD_KINDS: ReadonlySet<string> = new Set([
   'ReplicaSet',
   'Pod',
 ]);
+const POLL_MS = 60;
 const isNamespaced = (kind: string) => kind !== 'PriorityClass' && kind !== 'RuntimeClass';
 
 interface Files {
@@ -78,11 +80,33 @@ export async function applyManifests(
     // The API server lets every pod in until the controller has written the limits into the status of a new quota.
     if (kind === 'ResourceQuota') await driver.untilQuiet();
   }
+  const orphans = new Set<string>();
   for (const object of known.values()) {
     const { kind, metadata } = object;
     // A replay creates only the workloads that belong to its story.
     if (!isNamespaced(kind!) || (WORKLOAD_KINDS.has(kind!) && !workloadOf(world, object))) continue;
     const path = api.path(kind!, metadata.namespace ?? 'default', metadata.name);
+    if (WORKLOAD_KINDS.has(kind!)) {
+      const { metadata: running } = (await api.request('GET', path)) as KubeObject;
+      orphans.add(running.uid!);
+    }
     await api.request('DELETE', path, { propagationPolicy: 'Background' });
+  }
+  await untilCollected(api, orphans);
+}
+
+/** The garbage collector deletes the pods of a deleted workload; its queues are never empty for long. */
+async function untilCollected(api: KubeApi, deleted: ReadonlySet<string>): Promise<void> {
+  if (deleted.size === 0) return;
+  const end = Date.now() + 30_000;
+  const owners = new Set(deleted);
+  const isOwned = ({ metadata }: KubeObject) =>
+    metadata.ownerReferences?.some(({ uid }) => owners.has(uid)) ?? false;
+  for (;;) {
+    for (const set of (await api.list('ReplicaSet')).filter(isOwned)) owners.add(set.metadata.uid!);
+    const left = (await api.list('Pod')).filter((pod) => isOwned(pod) && !pod.metadata.deletionTimestamp);
+    if (left.length === 0) return;
+    if (Date.now() > end) throw new Error(`${left.length} pods of deleted workloads still run after 30 s`);
+    await delay(POLL_MS);
   }
 }

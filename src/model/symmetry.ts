@@ -36,6 +36,7 @@ export function findSymmetry(
       Array.from(room.subarray(n * resources, (n + 1) * resources), String),
       rules.map((rule) => [
         rule.allowedNodes[n],
+        rule.keepsPods[n],
         rule.preferredNodeWeights[n],
         [...rule.hardSpread, ...rule.softSpread].map((spread) => spread.counted[n]),
       ]),
