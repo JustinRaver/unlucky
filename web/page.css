@@ -466,7 +466,9 @@ button.name:hover {
 
 .table {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) repeat(var(--nodes), minmax(44px, var(--widest))) auto;
+  grid-template-columns: minmax(180px, 1fr) repeat(var(--nodes), minmax(var(--narrowest), var(--widest))) auto;
+  /* A name such as "node-a" fits into 50 px, beside the gap between two zones. */
+  --narrowest: clamp(44px, (100% - 230px) / (var(--nodes) + 1), 50px);
   --widest: 56px;
   margin-top: 20px;
   font-size: 14px;
@@ -487,7 +489,7 @@ button.name:hover {
 .zones > *,
 .names > * {
   align-self: end;
-  padding: 0 2px 4px;
+  padding: 0 0 4px;
   color: var(--soft);
   font-size: 12px;
   line-height: 1.3;
