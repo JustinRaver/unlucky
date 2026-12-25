@@ -1,3 +1,5 @@
+import type { KubeObject } from './api.ts';
+
 /** Marks that the harness puts on real objects; kwok reads them in the stages below. */
 export const MARK = {
   /** On a pod template: number of the version, starting with 0. */
@@ -51,7 +53,18 @@ const NODE_STATUS = `conditions:
 {{ end }}
 phase: Running`;
 
-function stage(name: string, kind: 'Pod' | 'Node', conditions: object[], next: object): object {
+/** The kinds with stages, in the order in which kwok has to get them. */
+export const STAGE_KINDS = ['Node', 'Pod', 'ConfigMap'] as const;
+
+interface Stage extends KubeObject {
+  spec: {
+    resourceRef: { apiGroup: string; kind: (typeof STAGE_KINDS)[number] };
+    selector: object;
+    next: object;
+  };
+}
+
+function stage(name: string, kind: (typeof STAGE_KINDS)[number], conditions: object[], next: object): Stage {
   return {
     apiVersion: 'kwok.x-k8s.io/v1alpha1',
     kind: 'Stage',
@@ -64,7 +77,7 @@ function stage(name: string, kind: 'Pod' | 'Node', conditions: object[], next: o
  * What a kubelet does, as kwok stages. With `gated` a pod starts and stops only when the harness says so.
  * https://kwok.sigs.k8s.io/docs/user/stages-configuration/
  */
-export function kubeletStages(gated: boolean): object[] {
+export function kubeletStages(gated: boolean): Stage[] {
   const alive = [deleted('DoesNotExist'), annotation(MARK.frozen, 'DoesNotExist')];
   const isReady = '.status.conditions.[] | select( .type == "Ready" ) | .status';
   return [
@@ -103,6 +116,8 @@ export function kubeletStages(gated: boolean): object[] {
       ],
       { finalizers: { empty: true }, delete: true },
     ),
+    // Matches nothing. kwok reads stages in order, so when it knows this one it knows all those for pods.
+    stage('all-stages-known', 'ConfigMap', [annotation(MARK.start, 'Exists')], {}),
   ];
 }
 
@@ -132,7 +147,8 @@ export function clusterConfig(gated: boolean): string {
   const kwokctl = {
     apiVersion: 'config.kwok.x-k8s.io/v1alpha1',
     kind: 'KwokctlConfiguration',
-    ...(gated ? { options: { kubeSchedulerConfig: SCHEDULER_CONFIG_PATH } } : {}),
+    // The stages come later and one after the other, see `KwokCluster`.
+    options: { enableCRDs: ['Stage'], ...(gated ? { kubeSchedulerConfig: SCHEDULER_CONFIG_PATH } : {}) },
     componentsPatches: [
       patch('kwok-controller', {
         'node-lease-duration-seconds': String(SILENCE_SECONDS),
@@ -158,5 +174,5 @@ export function clusterConfig(gated: boolean): string {
       }),
     ],
   };
-  return [kwokctl, ...kubeletStages(gated)].map((entry) => JSON.stringify(entry)).join('\n---\n');
+  return JSON.stringify(kwokctl);
 }

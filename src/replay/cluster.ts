@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { InputError } from '../manifest/errors.ts';
 import { KubeApi } from './api.ts';
-import { clusterConfig, SCHEDULER_CONFIG } from './stages.ts';
+import { clusterConfig, kubeletStages, SCHEDULER_CONFIG, STAGE_KINDS } from './stages.ts';
 
 export const KUBERNETES_VERSION = 'v1.36.1';
 /** Pinned by digest, so Docker checks what it downloads. */
@@ -116,7 +116,34 @@ export class KwokCluster {
       controllers: await publishedPort(this.name, PORTS.controllers),
     };
     this.#api = new KubeApi(`http://127.0.0.1:${this.#ports.api}`);
-    await this.#untilReady();
+    await this.#until('the control plane', async () => {
+      // The default service account of a namespace has to exist before the API server accepts pods there.
+      await this.api.request('GET', '/api/v1/namespaces/default/serviceaccounts/default');
+      await this.api.list('Stage');
+      await this.activity();
+    });
+    await this.#startKubelets(gated);
+  }
+
+  /**
+   * kwok 0.8.0 starts its controllers in the order in which it sees their stages, and in a random one when it sees
+   * several at once. When the one for pods is first, it never learns who holds the lease of a node, and starts pods on
+   * dead machines: https://github.com/kubernetes-sigs/kwok/blob/v0.8.0/pkg/kwok/controllers/controller.go
+   */
+  async #startKubelets(gated: boolean): Promise<void> {
+    const stages = kubeletStages(gated);
+    for (const kind of STAGE_KINDS) {
+      for (const stage of stages.filter(({ spec }) => spec.resourceRef.kind === kind)) {
+        await this.api.create(stage);
+      }
+      await this.#until(`the kwok controller for a ${kind}`, async () => {
+        const log = await this.logs('kwok-controller');
+        const isStarted = log
+          .split('\n')
+          .some((line) => line.includes('Start stage controller') && line.includes(`"${kind}"`));
+        if (!isStarted) throw new Error('its log does not say that it has started');
+      });
+    }
   }
 
   async stop(): Promise<void> {
@@ -171,14 +198,13 @@ export class KwokCluster {
       .reduce((total, { value }) => total + value, 0);
   }
 
-  /** The default service account of a namespace has to exist before the API server accepts pods there. */
-  async #untilReady(): Promise<void> {
+  /** Tries until the check throws no error. */
+  async #until(what: string, check: () => Promise<void>): Promise<void> {
     const end = Date.now() + START_LIMIT_MS;
     let problem = '';
     while (Date.now() < end) {
       try {
-        await this.api.request('GET', '/api/v1/namespaces/default/serviceaccounts/default');
-        await this.activity();
+        await check();
         return;
       } catch (error) {
         problem = (error as Error).message;
@@ -193,7 +219,7 @@ export class KwokCluster {
     );
     const { stdout, stderr } = await run('docker', ['logs', '--tail', '15', this.name]);
     throw new Error(
-      `the control plane in ${this.name} was not ready after ${START_LIMIT_MS / 1000} s: ${problem}\n` +
+      `${what} in ${this.name} was not ready after ${START_LIMIT_MS / 1000} s: ${problem}\n` +
         `container: ${state.trim()}\n${stdout}${stderr}`,
     );
   }

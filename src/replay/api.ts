@@ -40,6 +40,7 @@ const PLURALS: Record<string, string> = {
   Namespace: '/api/v1/namespaces',
   Node: '/api/v1/nodes',
   PriorityClass: '/apis/scheduling.k8s.io/v1/priorityclasses',
+  Stage: '/apis/kwok.x-k8s.io/v1alpha1/stages',
 };
 
 export class ApiError extends Error {
