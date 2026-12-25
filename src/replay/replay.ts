@@ -9,8 +9,9 @@ import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
-import { Driver, endpointsOf, observe } from './driver.ts';
+import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
+import { isBoundAtBirth, placementOrder } from './order.ts';
 import {
   isPodReady,
   lineOfClusterPod,
@@ -21,7 +22,17 @@ import {
   snapshotOfModel,
 } from './snapshot.ts';
 import { GATE, MARK } from './stages.ts';
-import type { Everything } from './unfinished.ts';
+import { endpointsOf, type Everything } from './unfinished.ts';
+
+/** The control plane decided something at the start that the replay cannot steer, so there is no story to repeat. */
+export class OtherStart extends Error {}
+
+class MissingPod extends Error {}
+
+/** Longer than any replay. */
+const HOLD_SECONDS = 3600;
+const QUOTA_RACE =
+  'a quota has no room for all pods at the start, and the controllers let in others than in this story';
 
 export interface ReplayStep {
   text: string;
@@ -66,8 +77,12 @@ export class Replay {
       onStep(step);
     };
 
-    await this.#start(trace.start);
+    const isShort = this.#isQuotaShort(trace.start);
+    await this.#start(trace.start).catch((error: unknown) => {
+      throw isShort && error instanceof MissingPod ? new OtherStart(QUOTA_RACE) : error;
+    });
     difference = (await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start));
+    if (isShort && difference) throw new OtherStart(QUOTA_RACE);
     report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
     let before = trace.start;
     for (let index = 0; index < trace.steps.length && !difference; index++) {
@@ -83,9 +98,24 @@ export class Replay {
     return { steps, difference, ...(await this.#ending()) };
   }
 
+  /** Whether a quota keeps some pods out already at the start. */
+  #isQuotaShort(state: State): boolean {
+    const narrator = new Narrator(this.#stepper);
+    const pods = Array.from(state.pods.subarray(0, state.count));
+    return this.#stepper.world.workloads.some(
+      (workload) =>
+        workload.quotas.length > 0 &&
+        pods.filter((pod) => this.#stepper.workloadOf(pod) === workload).length <
+          narrator.wantedReplicas(state, workload),
+    );
+  }
+
   /** Real controllers never stop half-way, so a state in which one still has work cannot be compared. */
   #isAtRest(state: State): boolean {
     const stepper = this.#stepper;
+    for (const pod of state.pods.subarray(0, state.count)) {
+      if (stepper.codec.phase(pod) === Phase.Unscheduled && isBoundAtBirth(this.#stepper, pod)) return false;
+    }
     stepper.current.copyFrom(state);
     stepper.expandControllers(() => {});
     return stepper.steps === 0;
@@ -131,10 +161,10 @@ export class Replay {
     }
     if (own.size === 0) return;
     // A StatefulSet creates a pod only when the one before is ready, so place and start one after the other.
-    const left = Array.from(state.pods.subarray(0, state.count)).sort((a, b) => a - b);
-    for (const pod of left) {
-      const waiting = codec.pack(codec.kind(pod), -1, Phase.Unscheduled);
-      await this.#place(waiting, codec.node(pod));
+    for (const pod of placementOrder(this.#stepper, state)) {
+      const target = this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet' ? codec.node(pod) : -1;
+      const waiting = codec.pack(codec.kind(pod), target, Phase.Unscheduled);
+      if (!isBoundAtBirth(this.#stepper, pod)) await this.#place(waiting, codec.node(pod));
       await this.#markPod(codec.pack(codec.kind(pod), codec.node(pod), Phase.Bound), MARK.start);
     }
     await this.#driver.untilQuiet();
@@ -193,10 +223,13 @@ export class Replay {
         return;
       }
       case Step.NodeDetected:
-        for (const node of changed(NodeFlag.Detected)) await this.#driver.silence(nodeName(node));
+        for (const node of changed(NodeFlag.Detected)) {
+          await this.#holdOnNode(nodeName(node));
+          await this.#driver.silence(nodeName(node));
+        }
         return;
       case Step.TaintEviction:
-        return this.#shortenToleration(nodeName(subject), detail);
+        return this.#endWait(nodeName(subject), detail);
       case Step.NodeBack: {
         const { pods } = await this.#driver.untilQuiet();
         for (const node of changed(NodeFlag.Down)) await this.#driver.bringBack(nodeName(node), pods);
@@ -217,6 +250,7 @@ export class Replay {
         return;
       }
       case Step.Schedule:
+        if (isBoundAtBirth(this.#stepper, subject)) return;
         // After a preemption the pod has no gate any more and moves by itself.
         return this.#place(subject, detail);
       case Step.Preempt:
@@ -271,33 +305,21 @@ export class Replay {
     }
   }
 
-  /** The taint manager takes the shortest toleration of a pod, so a second one replaces the wait of minutes. */
-  async #shortenToleration(node: string, seconds: number): Promise<void> {
+  /** The replay says when the wait of a pod on a dead node is over, also when the pod asks for a short one. */
+  async #holdOnNode(node: string): Promise<void> {
     const { pods } = await this.#driver.untilQuiet();
-    for (const pod of pods) {
-      if (pod.spec?.nodeName !== node || pod.metadata.deletionTimestamp) continue;
-      const tolerations = (pod.spec.tolerations ?? []) as {
-        key?: string;
-        effect?: string;
-        tolerationSeconds?: number;
-      }[];
-      const waits = tolerations.some(
-        ({ key, effect, tolerationSeconds }) =>
-          key === 'node.kubernetes.io/unreachable' &&
-          effect !== 'NoSchedule' &&
-          tolerationSeconds === seconds,
-      );
-      if (!waits) continue;
-      const short = {
-        key: 'node.kubernetes.io/unreachable',
-        operator: 'Exists',
-        effect: 'NoExecute',
-        tolerationSeconds: 1,
-      };
-      const path = this.#cluster.api.path('Pod', pod.metadata.namespace!, pod.metadata.name);
-      const patch = { spec: { tolerations: [...tolerations, short] } };
-      await this.#cluster.api.request('PATCH', path, patch, 'application/merge-patch+json');
-    }
+    await Promise.all(podsOn(node, pods).map((pod) => this.#driver.tolerateFor(pod, HOLD_SECONDS)));
+  }
+
+  /** A wait that has begun only gets longer (taint_eviction.go processPodOnNode), so it has to begin again. */
+  async #endWait(node: string, seconds: number): Promise<void> {
+    const everything = await this.#driver.untilQuiet();
+    const observed = observe(everything, this.#namespaces);
+    const leaving = this.#stepper.world.workloads
+      .filter(({ unreachableSeconds }) => unreachableSeconds === seconds)
+      .flatMap((workload) => this.#podsOf(workload, observed));
+    await Promise.all(podsOn(node, leaving).map((pod) => this.#driver.tolerateFor(pod, 1)));
+    await this.#driver.renewTaint(node);
   }
 
   async #markPod(pod: number, mark: string): Promise<void> {
@@ -308,7 +330,7 @@ export class Replay {
   async #findPod(pod: number): Promise<KubeObject> {
     const everything = await this.#atRest();
     const [found] = this.#matching(everything, pod);
-    if (!found) throw new Error(`the cluster has no "${lineOfModelPod(this.#stepper, pod)}"`);
+    if (!found) throw new MissingPod(`the cluster has no "${lineOfModelPod(this.#stepper, pod)}"`);
     return found;
   }
 

@@ -1,0 +1,59 @@
+import { Refusal } from '../model/scheduler.ts';
+import { NodeFlag, Phase, type State } from '../model/state.ts';
+import type { Stepper } from '../model/stepper.ts';
+
+/** With `nodeName` a pod has its node from the first moment on; only the model shows it waiting before. */
+export function isBoundAtBirth(stepper: Stepper, pod: number): boolean {
+  return stepper.workloadOf(pod).spec.template.nodeName !== null;
+}
+
+/**
+ * The pods of a first state in an order in which the scheduler can place them: a spread rule, for example, may
+ * allow the second pod of a node only when the other nodes have one.
+ */
+export function placementOrder(stepper: Stepper, target: State): number[] {
+  const { world, codec, scheduler } = stepper;
+  const state = stepper.newState();
+  world.nodes.forEach((node, index) => {
+    if (node.unschedulable) state.head[codec.layout.node + index] = NodeFlag.Cordoned;
+  });
+  const all = Array.from(target.pods.subarray(0, target.count)).sort((a, b) => a - b);
+  const ordinalOf = (pod: number) => world.kinds[codec.kind(pod)]!.ordinal;
+  const isNext = (pod: number, rest: number[]) => {
+    const workload = stepper.workloadOf(pod);
+    // The controller creates such a pod only when the ones before it are ready.
+    const isOrdered = workload.spec.kind === 'StatefulSet' && !workload.spec.parallel;
+    return (
+      !isOrdered ||
+      !rest.some((other) => stepper.workloadOf(other) === workload && ordinalOf(other) < ordinalOf(pod))
+    );
+  };
+  const fits = (pod: number) => {
+    if (isBoundAtBirth(stepper, pod)) return true;
+    scheduler.prepare(state, codec.kind(pod));
+    return scheduler.refusal(state, codec.node(pod)) === Refusal.None;
+  };
+  const failed = new Set<string>();
+  const order: number[] = [];
+  const placeRest = (rest: number[]): boolean => {
+    if (rest.length === 0) return true;
+    if (failed.has(rest.join())) return false;
+    for (const pod of new Set(rest)) {
+      if (!isNext(pod, rest) || !fits(pod)) continue;
+      const count = state.count;
+      state.add(codec.withPhase(pod, Phase.Available));
+      order.push(pod);
+      const index = rest.indexOf(pod);
+      if (placeRest([...rest.slice(0, index), ...rest.slice(index + 1)])) return true;
+      order.pop();
+      state.count = count;
+    }
+    failed.add(rest.join());
+    return false;
+  };
+  const atBirth = all.filter((pod) => isBoundAtBirth(stepper, pod));
+  if (!placeRest([...atBirth, ...all.filter((pod) => !atBirth.includes(pod))])) {
+    throw new Error('the scheduler cannot place the pods of the first state one after the other');
+  }
+  return order;
+}

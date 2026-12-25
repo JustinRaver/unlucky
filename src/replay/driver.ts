@@ -4,7 +4,14 @@ import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
 import { MARK } from './stages.ts';
-import { type Everything, lostNodes, refusedOwners, unfinishedWork } from './unfinished.ts';
+import {
+  type Everything,
+  lostNodes,
+  refusedOwners,
+  type Toleration,
+  unfinishedWork,
+  unreachableToleration,
+} from './unfinished.ts';
 
 const QUIET_MS = 150;
 const POLL_MS = 60;
@@ -46,6 +53,7 @@ export class Driver {
       budgets,
       quotas,
       autoscalers,
+      services,
       endpointSlices,
     ] = await Promise.all([
       api.list('Pod'),
@@ -57,10 +65,11 @@ export class Driver {
       api.list('PodDisruptionBudget'),
       api.list('ResourceQuota'),
       api.list('HorizontalPodAutoscaler'),
+      api.list('Service'),
       api.list('EndpointSlice'),
     ]);
     const workloads = { deployments, statefulSets, daemonSets, replicaSets };
-    return { pods, nodes, ...workloads, budgets, quotas, autoscalers, endpointSlices };
+    return { pods, nodes, ...workloads, budgets, quotas, autoscalers, services, endpointSlices };
   }
 
   /**
@@ -255,6 +264,28 @@ export class Driver {
     await this.#holdLease(node, 'nobody', 3600);
   }
 
+  /** How long the pod stays on a node that is unreachable; a pod that never leaves stays as it is. */
+  async tolerateFor(pod: KubeObject, seconds: number): Promise<void> {
+    const tolerations = (pod.spec?.tolerations ?? []) as Toleration[];
+    const own = unreachableToleration(tolerations);
+    if (own?.tolerationSeconds === undefined || pod.metadata.deletionTimestamp) return;
+    const changed = tolerations.map((one) => (one === own ? { ...own, tolerationSeconds: seconds } : one));
+    const { api } = this.#cluster;
+    const path = api.path('Pod', pod.metadata.namespace!, pod.metadata.name);
+    await api.request('PATCH', path, { spec: { tolerations: changed } }, 'application/merge-patch+json');
+  }
+
+  /** The node controller notices the missing taint and puts it back, and all waits on the node begin again. */
+  async renewTaint(node: string): Promise<void> {
+    const { api } = this.#cluster;
+    const found = (await api.list('Node')).find(({ metadata }) => metadata.name === node);
+    const taints = ((found?.spec?.taints ?? []) as { key: string; effect: string }[]).filter(
+      ({ key, effect }) => key !== 'node.kubernetes.io/unreachable' || effect !== 'NoExecute',
+    );
+    const patch = { spec: { taints } };
+    await api.request('PATCH', api.path('Node', '', node), patch, 'application/merge-patch+json');
+  }
+
   async bringBack(node: string, pods: KubeObject[]): Promise<void> {
     if (this.#silent.delete(node)) {
       await this.#holdLease(node, null, 1);
@@ -315,7 +346,7 @@ function podNames({ pods }: Everything): string {
     .join();
 }
 
-function podsOn(node: string, pods: KubeObject[]): KubeObject[] {
+export function podsOn(node: string, pods: KubeObject[]): KubeObject[] {
   return pods.filter(({ spec }) => spec?.nodeName === node);
 }
 
@@ -325,21 +356,6 @@ function podsToDrain({ pods }: Everything, node: string): KubeObject[] {
     ({ metadata }) =>
       metadata.ownerReferences?.find((reference) => reference.controller)?.kind !== 'DaemonSet',
   );
-}
-
-interface Endpoint {
-  nodeName: string;
-  conditions: { ready?: boolean };
-}
-
-export function endpointsOf(slices: KubeObject[], service: { namespace: string; name: string }): Endpoint[] {
-  return slices
-    .filter(
-      ({ metadata }) =>
-        metadata.namespace === service.namespace &&
-        metadata.labels?.['kubernetes.io/service-name'] === service.name,
-    )
-    .flatMap((slice) => (slice as unknown as { endpoints: Endpoint[] | null }).endpoints ?? []);
 }
 
 /** The part of the cluster that belongs to some namespaces, in the form that a snapshot needs. */

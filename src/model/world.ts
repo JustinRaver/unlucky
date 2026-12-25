@@ -339,16 +339,16 @@ function resolvePriority(
   };
 }
 
-/** https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions */
+/**
+ * https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions
+ * The first toleration that matches counts, not the shortest:
+ * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/core/v1/helper/helpers.go GetMatchingTolerations
+ */
 function unreachableSeconds({ kind, template }: Workload): number | null {
   if (kind === 'DaemonSet') return null;
   const taint = { key: 'node.kubernetes.io/unreachable', value: '', effect: 'NoExecute' };
-  const seconds = template.tolerations
-    .filter((toleration) => matchesTaint(toleration, taint))
-    .map((toleration) => toleration.seconds);
-  if (seconds.length === 0) return 300;
-  const limited = seconds.filter((value) => value !== null);
-  return limited.length === 0 ? null : Math.min(...limited);
+  const first = template.tolerations.find((toleration) => matchesTaint(toleration, taint));
+  return first ? first.seconds : 300;
 }
 
 function collectResources(workloads: Workload[]): string[] {

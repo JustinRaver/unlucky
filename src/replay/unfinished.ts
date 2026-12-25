@@ -13,6 +13,7 @@ export interface Everything {
   budgets: KubeObject[];
   quotas: KubeObject[];
   autoscalers: KubeObject[];
+  services: KubeObject[];
   endpointSlices: KubeObject[];
 }
 
@@ -25,10 +26,13 @@ export interface Expectations {
 
 /** What a cluster still has to do according to its own objects, or `null` when it is done. */
 export function unfinishedWork(everything: Everything, expected: Expectations): string | null {
+  // When no node is ready, the node controller takes back its evictions and starts no new ones.
+  const evicts = everything.nodes.some(({ metadata }) => !expected.silentNodes.has(metadata.name));
   return (
     staleStatus(everything, expected) ??
-    first(everything.nodes, (node) => staleTaints(node, expected.silentNodes)) ??
-    first(everything.pods, (pod) => podOnItsWay(pod, expected)) ??
+    first(everything.nodes, (node) => staleTaints(node, expected.silentNodes, evicts)) ??
+    first(everything.pods, (pod) => podOnItsWay(pod, expected, evicts)) ??
+    first(everything.services, (service) => staleEndpoints(service, everything)) ??
     first(everything.quotas, (quota) => staleQuota(quota, everything, expected.silentNodes)) ??
     first(everything.autoscalers, (autoscaler) => sizeOutOfRange(autoscaler, everything))
   );
@@ -57,17 +61,22 @@ function staleStatus(everything: Everything, { gated }: Expectations): string | 
   });
 }
 
-function staleTaints({ metadata, spec }: KubeObject, silentNodes: ReadonlySet<string>): string | null {
+function staleTaints(
+  { metadata, spec }: KubeObject,
+  silentNodes: ReadonlySet<string>,
+  evicts: boolean,
+): string | null {
   const taints = (spec?.taints ?? []) as { key: string; effect: string }[];
   const has = (key: string) => taints.some((taint) => taint.key === `node.kubernetes.io/${key}`);
   const unreachable = taints.filter(({ key }) => key === 'node.kubernetes.io/unreachable').length;
-  if (silentNodes.has(metadata.name) ? unreachable < 2 : unreachable > 0 || has('not-ready')) {
+  const wanted = silentNodes.has(metadata.name) ? (evicts ? 2 : 1) : 0;
+  if (unreachable !== wanted || (wanted === 0 && has('not-ready'))) {
     return 'its taints are not up to date';
   }
   return Boolean(spec?.unschedulable) === has('unschedulable') ? null : 'its cordon is not up to date';
 }
 
-function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations): string | null {
+function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations, evicts: boolean): string | null {
   const { metadata, spec, status } = pod;
   const marks = metadata.annotations ?? {};
   const isSilent = silentNodes.has(String(spec?.nodeName));
@@ -75,7 +84,9 @@ function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations): str
   if (marks[MARK.frozen] || isSilent) {
     if (!isSilent) return null;
     if (isPodReady(pod)) return 'is not marked as unready yet';
-    return !metadata.deletionTimestamp && mustLeave(pod) ? 'waits for its eviction from a dead node' : null;
+    return evicts && !metadata.deletionTimestamp && mustLeave(pod)
+      ? 'waits for its eviction from a dead node'
+      : null;
   }
   if (metadata.deletionTimestamp) return gated && !marks[MARK.finish] ? null : 'stops';
   if (!spec?.nodeName || (gated && !marks[MARK.start])) return null;
@@ -83,21 +94,65 @@ function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations): str
   return isDone ? null : 'starts';
 }
 
+/**
+ * When its cache is behind, the controller tries again after a second, and no queue shows that:
+ * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/endpointslice/endpointslice_controller.go
+ */
+function staleEndpoints(service: KubeObject, { pods, endpointSlices }: Everything): string | null {
+  const { selector, publishNotReadyAddresses } = (service.spec ?? {}) as {
+    selector?: Record<string, string>;
+    publishNotReadyAddresses?: boolean;
+  };
+  if (!selector) return null;
+  const { namespace, name } = service.metadata;
+  const isWanted = (pod: KubeObject) =>
+    pod.metadata.namespace === namespace &&
+    Object.entries(selector).every(([key, value]) => pod.metadata.labels?.[key] === value) &&
+    Boolean(pod.status?.podIP) &&
+    (publishNotReadyAddresses || (isPodReady(pod) && !pod.metadata.deletionTimestamp));
+  const wanted = pods.filter(isWanted).map(({ metadata }) => metadata.uid!);
+  const ready = endpointsOf(endpointSlices, { namespace: namespace!, name })
+    .filter(({ conditions }) => conditions.ready)
+    .map(({ targetRef }) => targetRef?.uid ?? '');
+  return wanted.sort().join() === ready.sort().join() ? null : 'its endpoints are not up to date';
+}
+
+interface Endpoint {
+  nodeName: string;
+  conditions: { ready?: boolean };
+  targetRef?: { uid?: string };
+}
+
+export function endpointsOf(slices: KubeObject[], service: { namespace: string; name: string }): Endpoint[] {
+  return slices
+    .filter(
+      ({ metadata }) =>
+        metadata.namespace === service.namespace &&
+        metadata.labels?.['kubernetes.io/service-name'] === service.name,
+    )
+    .flatMap((slice) => (slice as unknown as { endpoints: Endpoint[] | null }).endpoints ?? []);
+}
+
 /** Longer times than this belong to pods that the replay itself sends away when the story says so. */
 const SOON_SECONDS = 60;
 
 function mustLeave({ spec }: KubeObject): boolean {
-  const tolerations = (spec?.tolerations ?? []) as {
-    key?: string;
-    effect?: string;
-    tolerationSeconds?: number;
-  }[];
-  const matching = tolerations.filter(
+  const toleration = unreachableToleration((spec?.tolerations ?? []) as Toleration[]);
+  return (toleration ? (toleration.tolerationSeconds ?? Infinity) : 0) < SOON_SECONDS;
+}
+
+export interface Toleration {
+  key?: string;
+  effect?: string;
+  tolerationSeconds?: number;
+}
+
+/** The one that says how long a pod stays on a dead node: the first that matches, as in the model. */
+export function unreachableToleration(tolerations: Toleration[]): Toleration | undefined {
+  return tolerations.find(
     ({ key, effect }) =>
       (!key || key === 'node.kubernetes.io/unreachable') && (!effect || effect === 'NoExecute'),
   );
-  if (matching.length === 0) return true;
-  return Math.min(...matching.map(({ tolerationSeconds }) => tolerationSeconds ?? Infinity)) < SOON_SECONDS;
 }
 
 function staleQuota(

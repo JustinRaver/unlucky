@@ -113,9 +113,9 @@ unlucky prints a note for each field in your manifests that it does not know. By
 - the time between two actions of controllers, unless `--races` is on. With it, the eviction API may see a
   budget that is some milliseconds old;
 - the map `disruptedPods` in the status of a budget: an eviction and the deletion are one step;
-- the pause of the node controller when it loses many nodes at once. If all nodes of a cluster are gone, or if
-  in a small cluster at least 3 nodes and 55 % of a zone are gone but not all, Kubernetes stops to evict pods.
-  The model evicts them anyway.
+- the pause of the node controller when it loses a large part of a zone: if in a small cluster at least 3 nodes and
+  55 % of a zone are gone but not all, Kubernetes stops to evict pods. The model evicts them anyway. That needs
+  three failures of single nodes, so `--failures 3`. The pause when no node at all is ready is modelled.
 
 ## Comparison with a real control plane
 
@@ -166,7 +166,8 @@ autoscaler itself. At each point where the controllers are at rest it compares t
 the ready endpoints, or opens every gate and checks that the drain or the rollout is still stuck.
 
 It cannot force the order of two controllers that act at the same moment, a budget that is out of date (`--races`),
-or a tie between victims of a preemption, which the scheduler breaks by start time.
+a tie between victims of a preemption, which the scheduler breaks by start time, or which pods a quota lets in when
+it has no room for all of them at the start. In the last case it says so and does not count as a difference.
 
 `node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
 the real control plane. @@REPLAY@@

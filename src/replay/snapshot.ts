@@ -22,14 +22,21 @@ function podLine(workload: string, ordinal: number | null, revision: number, nod
   return `pod ${name} version ${revision} ${node ? `on ${node} ` : ''}${phase}`;
 }
 
+/** The controller creates each pod of a DaemonSet for one node, so a waiting one cannot stand for another. */
+function waitingFor(node: string): string {
+  return `waiting for ${node}`;
+}
+
 /** How the cluster shows a pod of the model; pods with the same line can stand for each other. */
 export function lineOfModelPod({ world, codec }: Stepper, pod: number): string {
   const { workload, revision, ordinal } = world.kinds[codec.kind(pod)]!;
   const { spec } = world.workloads[workload]!;
   const phase = codec.phase(pod);
-  const node = phase === Phase.Unscheduled ? '' : world.nodes[codec.node(pod)]!.name;
+  const name = codec.node(pod) < 0 ? '' : world.nodes[codec.node(pod)]!.name;
   const own = spec.kind === 'StatefulSet' ? ordinal : null;
-  return podLine(`${spec.kind}/${spec.name}`, own, revision, node, PHASE_NAMES[phase]!);
+  const isWaiting = phase === Phase.Unscheduled;
+  const state = isWaiting && spec.kind === 'DaemonSet' ? waitingFor(name) : PHASE_NAMES[phase]!;
+  return podLine(`${spec.kind}/${spec.name}`, own, revision, isWaiting ? '' : name, state);
 }
 
 export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
@@ -84,7 +91,8 @@ export function lineOfClusterPod(world: World, { replicaSets }: Observed, pod: K
   }
   const ordinal = kind === 'StatefulSet' ? Number(pod.metadata.name.split('-').at(-1)) : null;
   const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
-  return podLine(`${kind}/${name}`, ordinal, revision, String(pod.spec?.nodeName ?? ''), phase);
+  const state = phase === 'waiting' && kind === 'DaemonSet' ? waitingFor(targetOf(pod)) : phase;
+  return podLine(`${kind}/${name}`, ordinal, revision, String(pod.spec?.nodeName ?? ''), state);
 }
 
 export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
@@ -107,6 +115,20 @@ export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
 export function isPodReady(pod: KubeObject): boolean {
   const conditions = (pod.status?.conditions ?? []) as { type: string; status: string }[];
   return conditions.some(({ type, status }) => type === 'Ready' && status === 'True');
+}
+
+/** https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/daemon/util/daemonset_util.go ReplaceDaemonSetPodNodeNameNodeAffinity */
+function targetOf(pod: KubeObject): string {
+  const { nodeAffinity } = (pod.spec?.affinity ?? {}) as {
+    nodeAffinity?: {
+      requiredDuringSchedulingIgnoredDuringExecution?: {
+        nodeSelectorTerms: { matchFields?: { key: string; values: string[] }[] }[];
+      };
+    };
+  };
+  const terms = nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms ?? [];
+  const fields = terms.flatMap(({ matchFields = [] }) => matchFields);
+  return fields.find(({ key }) => key === 'metadata.name')?.values[0] ?? '';
 }
 
 function phaseOf(pod: KubeObject): string {

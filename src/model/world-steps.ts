@@ -124,6 +124,10 @@ function failureSteps(stepper: Stepper): void {
     if (silent.length > 0) detect(stepper, zone, silent);
     if (world.options.nodesReturn) bringBack(stepper, zone, down);
   }
+  // When no node is ready, the node controller blames its own network and stops all evictions:
+  // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/nodelifecycle/node_lifecycle_controller.go handleDisruption
+  const looksAlive = (node: number) => !(stepper.flags(node) & (NodeFlag.Detected | NodeFlag.Gone));
+  if (!world.nodes.some((_, node) => looksAlive(node))) return;
   world.nodes.forEach((_, node) => {
     if (stepper.flags(node) & NodeFlag.Detected) evictByTaint(stepper, node);
   });

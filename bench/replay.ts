@@ -8,7 +8,7 @@ import type { Way } from '../src/check/ways.ts';
 import { parseManifests, type SourceFile } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS, type EventKind, type ModelOptions } from '../src/model/options.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../src/replay/cluster.ts';
-import { Replay } from '../src/replay/replay.ts';
+import { OtherStart, Replay } from '../src/replay/replay.ts';
 import { check } from '../src/report/build.ts';
 import { headline } from '../src/report/text.ts';
 import type { Finding } from '../src/report/types.ts';
@@ -64,7 +64,7 @@ function search(seed: number): Candidate | null {
 const eventsOf = ({ trace }: Finding) => trace.steps.filter(({ event }) => event).map(({ step }) => step);
 
 const amounts = new Map<string, number>();
-const failures: string[] = [];
+const otherStarts: number[] = [];
 let replayed = 0;
 let reproduced = 0;
 let seed = Number(values.case ?? values.from);
@@ -101,6 +101,10 @@ async function replay({ seed: own, files, finding, way }: Candidate): Promise<vo
       ].join('\n');
     }
   } catch (error) {
+    if (error instanceof OtherStart) {
+      otherStarts.push(own);
+      return;
+    }
     outcome = (error as Error).message;
   } finally {
     await cluster.stop();
@@ -108,7 +112,7 @@ async function replay({ seed: own, files, finding, way }: Candidate): Promise<vo
   replayed++;
   for (const name of [finding.kind, ...new Set(events)]) amounts.set(name, (amounts.get(name) ?? 0) + 1);
   if (outcome === '') reproduced++;
-  else failures.push(`seed ${own}: ${headline(finding)}\n${lines.join('\n')}\n  ${outcome}`);
+  else console.log(`seed ${own}: ${headline(finding)}\n${lines.join('\n')}\n  ${outcome}\n`);
   if (values.case) console.log(lines.join('\n'));
 }
 
@@ -118,10 +122,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 await KwokCluster.prepare();
 const first = seed;
 await Promise.all(Array.from({ length: Math.min(Number(values.clusters), wanted) }, work));
-for (const failure of failures) console.log(`${failure}\n`);
 const list = [...amounts].map(([name, amount]) => `${amount} ${name}`).join(', ');
 console.log(
   `Kubernetes ${KUBERNETES_VERSION}: ${reproduced} of ${replayed} random findings reproduced ` +
-    `(seeds ${first} to ${seed - 1}): ${list}`,
+    `(seeds ${first} to ${seed - 1}; ${otherStarts.length} not repeatable, because a quota let in other pods ` +
+    `at the start${otherStarts.length > 0 ? `: ${otherStarts.join(', ')}` : ''}): ${list}`,
 );
-process.exitCode = failures.length > 0 ? 1 : 0;
+process.exitCode = reproduced < replayed ? 1 : 0;
