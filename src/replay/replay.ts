@@ -6,7 +6,7 @@ import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
 import { allowedSize, type ModelService, type ModelWorkload } from '../model/world.ts';
 import { count, Narrator } from '../report/words.ts';
-import type { Trace, TraceStep } from '../search/trace.ts';
+import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { Driver, observe, podsOn } from './driver.ts';
@@ -87,11 +87,19 @@ export class Replay {
     difference = (await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start));
     if (isShort && difference) throw new OtherChoice(QUOTA_RACE);
     report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
+    // The first of the steps so far is the start.
+    const hadRace = () =>
+      hasQuotaRace(
+        this.#stepper,
+        [trace.start, ...trace.steps.map(({ after }) => after)].slice(0, steps.length),
+      );
     let before = trace.start;
     for (let index = 0; index < trace.steps.length && !difference; index++) {
       const step = trace.steps[index]!;
       if (!isController(step.step)) await this.#steerDeletions(before, trace.steps.slice(index));
-      await this.#act(before, step);
+      await this.#act(before, step).catch((error: unknown) => {
+        throw error instanceof MissingPod && hadRace() ? new OtherChoice(QUOTA_RACE) : error;
+      });
       const isAtRest = this.#isAtRest(step.after);
       if (isAtRest) difference = await this.#compare(step.after);
       if (difference && isOtherDaemonPod(difference, trace.steps.slice(0, index + 1))) {
@@ -101,25 +109,8 @@ export class Replay {
       before = step.after;
     }
     const end = difference ? { ending: '', reproduced: false } : await this.#ending();
-    if (!end.reproduced && this.#hasQuotaRace(trace)) throw new OtherChoice(QUOTA_RACE);
+    if (!end.reproduced && hadRace()) throw new OtherChoice(QUOTA_RACE);
     return { steps, difference, ...end };
-  }
-
-  /** Whether somewhere on the way several controllers want the last room of a quota at the same time. */
-  #hasQuotaRace({ start, steps }: Trace): boolean {
-    const stepper = this.#stepper;
-    return [start, ...steps.map(({ after }) => after)].some((state) => {
-      const waiting = stepper.world.workloads.filter(
-        (workload) => workload.quotas.length > 0 && stepper.missingPods(state, workload) > 0,
-      );
-      return (
-        waiting.length > 1 &&
-        waiting.some((workload) => {
-          const room = stepper.quotaRoom(state, workload);
-          return room > 0 && stepper.isQuotaContested(state, room);
-        })
-      );
-    });
   }
 
   /** Whether a quota keeps some pods out already at the start. */
@@ -569,5 +560,21 @@ function without(lines: string[], others: string[]): string[] {
     const index = rest.indexOf(line);
     if (index >= 0) rest.splice(index, 1);
     return index < 0;
+  });
+}
+
+/** Whether in one of the states several controllers want the last room of a quota at the same time. */
+export function hasQuotaRace(stepper: Stepper, states: State[]): boolean {
+  return states.some((state) => {
+    const waiting = stepper.world.workloads.filter(
+      (workload) => workload.quotas.length > 0 && stepper.missingPods(state, workload) > 0,
+    );
+    return (
+      waiting.length > 1 &&
+      waiting.some((workload) => {
+        const room = stepper.quotaRoom(state, workload);
+        return room > 0 && stepper.isQuotaContested(state, room);
+      })
+    );
   });
 }
