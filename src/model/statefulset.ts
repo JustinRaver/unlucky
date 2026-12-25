@@ -73,16 +73,26 @@ export function syncStatefulSet(view: StatefulSetView, rules: StatefulSetRules):
 
 /**
  * Which of the wanted pods a quota with too little room lets in, as indexes. An ordered set creates one after
- * the other; a parallel one in batches of 1, 2, 4 and so on, side by side, and stops after a batch with an error.
+ * the other; a parallel one in batches of 1, 2, 4 and so on, side by side, and stops after a batch with an error. The
+ * batches go over all `ordinals`, also over those that have a pod: stateful_set_control.go runForAll
  */
-export function acceptedCreations(wanted: number, room: number, parallel: boolean): number[][] {
+export function acceptedCreations(
+  wanted: number,
+  room: number,
+  parallel: boolean,
+  ordinals: number[] = Array.from({ length: wanted }, (_, index) => index),
+): number[][] {
   const first = (count: number) => Array.from({ length: count }, (_, index) => index);
   if (room >= wanted || !parallel) return [first(Math.min(wanted, room))];
   let done = 0;
-  for (let batch = 1; done + batch <= room; batch *= 2) done += batch;
-  const nextBatch = Math.min(done + 1, wanted - done);
-  const lucky = subsets(nextBatch, room - done);
-  return lucky.map((picked) => [...first(done), ...picked.map((index) => done + index)]);
+  for (let start = 0, size = 1; ; start += size, size *= 2) {
+    const batch = ordinals.filter((ordinal) => ordinal >= start && ordinal < start + size).length;
+    if (done + batch > room) {
+      const lucky = subsets(batch, room - done);
+      return lucky.map((picked) => [...first(done), ...picked.map((index) => done + index)]);
+    }
+    done += batch;
+  }
 }
 
 function subsets(count: number, size: number, from = 0): number[][] {

@@ -166,7 +166,12 @@ function syncStatefulSetStep(stepper: Stepper, workload: ModelWorkload): void {
   const contested = room < Infinity && wanted > 0 && stepper.isQuotaContested(current, room);
   const shares = contested ? Array.from({ length: Math.min(wanted, room) }, (_, index) => index + 1) : [room];
   for (const accepted of shares.flatMap((share) =>
-    acceptedCreations(wanted, share, workload.spec.parallel),
+    acceptedCreations(
+      wanted,
+      share,
+      workload.spec.parallel,
+      actions.create.map(({ ordinal }) => ordinal),
+    ),
   )) {
     const next = stepper.begin();
     for (const index of accepted) {

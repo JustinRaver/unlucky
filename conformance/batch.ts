@@ -3,6 +3,7 @@
  * for a long time, and the time limits of the other clusters must not run out meanwhile.
  */
 import { parentPort, workerData } from 'node:worker_threads';
+import { defaultNodes } from '../src/manifest/cluster.ts';
 import { parseManifests } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
@@ -16,6 +17,12 @@ import { comparableBudgets, snapshotOfCluster, type Snapshot } from '../src/repl
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { explainDifference, type Known } from './known.ts';
 import { endpointLine, Reference } from './reference.ts';
+
+/**
+ * The cases share a cluster, so a case can lose all of its nodes while others are still ready, and only without any
+ * ready node Kubernetes stops its evictions. This node stands for the others; no pod of a case may go there.
+ */
+const OUTSIDER = { ...defaultNodes(1, 1)[0]!, name: 'outsider', invented: false };
 
 const MAX_MODEL_STATES = 300_000;
 
@@ -70,7 +77,8 @@ class Running {
         drainedNodes: 'stay' as const,
         races,
       };
-      return new Reference(new Stepper(compileWorld(manifests, manifests.nodes, options)), MAX_MODEL_STATES);
+      const nodes = [...manifests.nodes, OUTSIDER];
+      return new Reference(new Stepper(compileWorld(manifests, nodes, options)), MAX_MODEL_STATES);
     };
     this.reference = make(true);
     this.strict = make(false);
@@ -155,7 +163,8 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   const { api } = cluster;
   const driver = new Driver(cluster, false);
   const all = batch.map((own) => new Running(own));
-  for (const { world } of all) for (const node of world.nodes) await api.create(clusterNode(node));
+  const own = all.flatMap(({ world }) => world.nodes).filter(({ name }) => name !== OUTSIDER.name);
+  for (const node of [...own, OUTSIDER]) await api.create(clusterNode(node));
   // A new node has a taint until it is ready, and a scheduler that sees the taint makes other choices.
   await driver.untilQuiet();
   await Promise.all(
