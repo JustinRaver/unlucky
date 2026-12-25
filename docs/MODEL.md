@@ -1,6 +1,7 @@
 # What the model does, and what it does not
 
-unlucky does not run your workloads. It searches all orders of events on a model of the Kubernetes controllers.
+unlucky does not run your workloads. Within its bounds it searches all orders of events on a model of the
+Kubernetes controllers.
 This page says what is in that model, so that you know what "no way found" is worth. The rules follow the
 sources of Kubernetes v1.36.1, and [`conformance/`](../conformance) compares the model with that version.
 
@@ -14,19 +15,32 @@ controllers allow.
 
 ## Events
 
-| Event                    | What happens                                                           | Default |
-| ------------------------ | ---------------------------------------------------------------------- | ------- |
-| `rollout`                | a new version of a workload that works                                 | yes     |
-| `bad-rollout`            | a new version whose pods never get ready; a revert may follow for free | no      |
-| `drain`                  | `kubectl drain --ignore-daemonsets --force`: cordon, then evictions    | yes     |
-| `node-failure`           | a machine stops without a word                                         | yes     |
-| `zone-failure`           | all machines of a zone stop                                            | yes     |
-| `crash`                  | the containers of one pod stop and start again                         | yes     |
-| `scale-down`, `scale-up` | the HorizontalPodAutoscaler picks another size within its limits       | down    |
+| Event                    | What happens                                                                                           | Default |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | ------- |
+| `rollout`                | a new version of a workload that works                                                                 | yes     |
+| `bad-rollout`            | a new version whose pods never get ready; a revert may follow for free                                 | no      |
+| `drain`                  | `kubectl drain --ignore-daemonsets --delete-emptydir-data --force`: cordon, list the pods, evict these | yes     |
+| `node-failure`           | a machine stops without a word                                                                         | yes     |
+| `zone-failure`           | all machines with the same zone label stop                                                             | yes     |
+| `crash`                  | the containers of one pod stop and start again                                                         | yes     |
+| `scale-down`, `scale-up` | the HorizontalPodAutoscaler picks another size within its limits                                       | down    |
 
 The default budget is 2 events, of which 1 may be a failure. The rest follows by itself and is free: a pod gets
 ready, a controller acts, a node is marked as unreachable, a failed or drained node comes back, an autoscaler
 raises a size again.
+
+A drain waits only for the pods that were on the node when it began, as `kubectl drain` does. A pod that tolerates
+the cordon and lands there later does not count.
+
+Four options change what comes back:
+
+- `--nodes-stay-down`: a machine that failed never returns. Its Node object stays, unreachable, so it still counts as
+  a topology domain, and its pods stay in deletion for ever. The drain of this node itself would never end either;
+  that is not reported.
+- `--drained-nodes-leave`: somebody deletes the Node object after the drain. The node is no topology domain any more,
+  and the pods of DaemonSets on it are gone.
+- `--drained-nodes-stay-cordoned`: the node stays, but takes no pods.
+- `--drains <n>`: so many nodes can be in a drain at the same time.
 
 ## Rules
 
@@ -34,20 +48,30 @@ raises a size again.
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Deployment              | rounding of `maxSurge` and `maxUnavailable`, clean-up of unhealthy old pods, proportional scaling, `Recreate`, `paused`, `minReadySeconds`                                                     | [deployment](https://github.com/kubernetes/kubernetes/tree/v1.36.1/pkg/controller/deployment)                                                                                                                                     |
 | ReplicaSet              | creation, order of deletion (unscheduled, pending, unready, crowded nodes); ties leave every choice open                                                                                       | [replica_set.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/replicaset/replica_set.go), [controller_utils.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/controller_utils.go) |
-| StatefulSet             | ordered and parallel, `partition`, `OnDelete`, update from the highest ordinal, stuck on a broken version                                                                                      | [stateful_set_control.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_set_control.go)                                                                                               |
+| StatefulSet             | ordered and parallel, `partition`, `OnDelete` (a pod gets the new version when something else replaces it), update from the highest ordinal, stuck on a broken version                         | [stateful_set_control.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_set_control.go)                                                                                               |
 | DaemonSet               | one pod per fitting node, automatic tolerations, `maxUnavailable`, `OnDelete`                                                                                                                  | [update.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/daemon/update.go)                                                                                                                                |
 | Scheduler, filters      | requests, taints, node selector, required node affinity, pod affinity and anti-affinity, hard topology spread with `minDomains`, `nodeAffinityPolicy`, `nodeTaintsPolicy` and `matchLabelKeys` | [plugins](https://github.com/kubernetes/kubernetes/tree/v1.36.1/pkg/scheduler/framework/plugins)                                                                                                                                  |
 | Scheduler, scores       | only to say whether a placement is a likely one, and for `--likely`                                                                                                                            | [default_plugins.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/scheduler/apis/config/v1/default_plugins.go)                                                                                                       |
 | Preemption              | victims by priority, budgets as best effort, `preemptionPolicy`                                                                                                                                | [default_preemption.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/scheduler/framework/plugins/defaultpreemption/default_preemption.go)                                                                            |
 | PodDisruptionBudget     | `minAvailable`, `maxUnavailable`, both policies for unhealthy pods, more than one budget for a pod                                                                                             | [disruption.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/disruption/disruption.go), [eviction.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/registry/core/pod/storage/eviction.go)    |
 | Node failure            | pods get unready, then leave after their toleration; a StatefulSet does not replace a pod until the node is back                                                                               | [nodes](https://kubernetes.io/docs/concepts/architecture/nodes/#node-controller)                                                                                                                                                  |
-| ResourceQuota           | number of pods, requests of cpu and memory                                                                                                                                                     | [quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/)                                                                                                                                                             |
-| HorizontalPodAutoscaler | any size between `minReplicas` and `maxReplicas`; a rollout resets the size when the manifest has `replicas`                                                                                   | [HPA](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)                                                                                                                                                 |
+| ResourceQuota           | number of pods, requests and limits; every container needs a value for what the quota limits, and `0` is one                                                                                   | [quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/)                                                                                                                                                             |
+| LimitRange              | `default` and `defaultRequest` of containers; pods outside of `min`, `max` or `maxLimitRequestRatio` are rejected                                                                              | [admission.go](https://github.com/kubernetes/kubernetes/blob/v1.36.1/plugin/pkg/admission/limitranger/admission.go)                                                                                                               |
+| HorizontalPodAutoscaler | any size between `minReplicas` and `maxReplicas`; `selectPolicy: Disabled` for each direction, but not the speed limits; a rollout resets the size when the manifest has `replicas`            | [HPA](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)                                                                                                                                                 |
 | Service                 | ready pods that match the selector, on machines that run                                                                                                                                       | [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)                                                                                                                                        |
 
 The scheduler may take any node that passes the filters, because scores depend on things that manifests do not
-show. When a way needs a node that the default scores do not prefer, the output says so and also prints the
-shortest way without such a choice, if there is one.
+show. The search first lets it take only nodes that its default scores like best. Where that finds nothing, a second
+search tries every other node, too, and marks what it finds with `~` as unlikely. `--any-placement` makes these ways
+count, and `--likely` leaves them out. The scores see only the pods of the group of workloads that is searched.
+
+A workload that no Service selects counts as a service of its own. With invented nodes nobody can say whether your
+cluster has a label such as `disktype=ssd`, so node selectors and required node affinities count as fulfilled, and a
+note names them. With `--cluster` or `--from-context` they are judged exactly.
+
+A pod with `spec.nodeName` ignores cordons and the rules of the scheduler. When its node is dead or full, the model
+lets it wait, where Kubernetes would create and reject it again and again. A paused Deployment counts as one that ran
+before somebody paused it.
 
 ## What "no way found" means
 
@@ -59,20 +83,30 @@ shortest way without such a choice, if there is one.
 
 ## How the search gets small
 
-- Groups of workloads that cannot influence each other are searched alone.
+- Groups of workloads that cannot influence each other are searched alone. They do when they share a service, a budget
+  or a quota, when a rule of one looks at the pods of the other, or when they can take each other's room.
+- Limited nodes do not put everything into one group. For each pod there is an upper bound for what all others can
+  ever have on a node, also during rollouts and after failures. If that bound always leaves the pod a node, the others
+  cannot make it wait. The argument is in [`src/model/capacity.ts`](../src/model/capacity.ts).
+- One influence stays between groups: a drain that a pod of one group blocks for ever keeps the node closed for the
+  others. Where that can matter, both groups get a search together.
 - States that differ only in the names of equal nodes or in revision numbers count as one.
 - Controllers act before the scheduler, unless `--races` is on.
 - When no rule tells the nodes of a zone apart, one node stands for all that no event has touched. This keeps
-  every behaviour and can add one, so each way is repeated on the full cluster before it is printed.
+  every behaviour and can add one, so each way is repeated on the full cluster before it is printed. A zone failure
+  always takes every node of the real zone.
+
+`node bench/shortcuts.ts` compares both shortcuts with one search of everything on the full cluster, for random
+manifests on random clusters. @@SHORTCUTS@@
 
 ## What is not modelled
 
 unlucky prints a note for each field in your manifests that it does not know. By design it leaves out:
 
-- Jobs, CronJobs, ReplicationControllers, Argo Rollouts, KEDA, the VerticalPodAutoscaler and LimitRanges;
+- Jobs, CronJobs, ReplicationControllers, Argo Rollouts, KEDA, and the VerticalPodAutoscaler;
 - volumes: a pod may move to any node;
 - host ports, dynamic resource allocation, scheduling gates, other schedulers;
-- a surge of a DaemonSet (`rollingUpdate.maxSurge`);
+- rollouts of a DaemonSet with `rollingUpdate.maxSurge`, which get a note;
 - failures of the control plane, networks between nodes, and load: a service with one ready pod counts as up
   even if one pod cannot carry the traffic. Use `--min` for that;
 - the time between two actions of controllers, unless `--races` is on. With it, the eviction API may see a
@@ -88,23 +122,11 @@ unlucky prints a note for each field in your manifests that it does not know. By
 server, controller manager and scheduler through [kwok](https://kwok.sigs.k8s.io), waits after every event until
 the control plane is idle, and checks that the real state is one of those that the model allows.
 
-Result of `node conformance/run.ts --from 1 --cases 1200` on Kubernetes v1.36.1:
-
-|                                                              |       |
-| ------------------------------------------------------------ | ----: |
-| Random cases                                                 | 1,200 |
-| Settled states compared                                      | 5,951 |
-| Cases that agree                                             | 1,187 |
-| ... of these also without `--races`, the default of a search | 1,161 |
-| Cases with a known difference, see below                     |     9 |
-| Cases with another difference                                |     0 |
-| Cases too large to follow all states                         |     4 |
-
-These seeds also served to find and fix mistakes in the model. When the seeds 401 to 800 ran for the first time,
-3 of 398 cases differed: two were mistakes that are fixed now, one was a known difference. The comparison checks
-where the controllers come to rest, not the states between, and the cases are small: 2 to 4 nodes and 4 events.
+@@CONF@@
 
 ### Known differences
+
+The comparison counts a case here only when everything that the difference cannot cause is the same as in the model.
 
 - **The scheduler can overlook that a pod fits.** The plugin for pod affinity ignores the deletion of a pod
   when a waiting pod with affinity to its own label becomes the first of its group. The pod waits until the
@@ -132,11 +154,18 @@ where the controllers come to rest, not the states between, and the cases are sm
 
 ### Replay
 
-`unlucky replay` starts a control plane with the nodes of the model and repeats the story step by step. It opens
-each step when its turn comes: a scheduling gate holds a pod back until the story places it, a strongly weighted
-preference picks the node among those that the real filters allow, and the deletion cost picks the victims among
-pods that are equal. At each point where the controllers are at rest it compares the whole state.
+`unlucky replay` starts a control plane with the nodes of the model and repeats the story step by step. This control
+plane is [kwok](https://kwok.sigs.k8s.io): the real etcd, API server, scheduler and controller manager, but no machines
+and no containers. "Ready" is a mark on the pod.
 
-It cannot force the order of two controllers that act at the same moment, a budget that is out of date
-(`--races`), or a tie between victims of a preemption, which the scheduler breaks by start time. The autoscaler
-does not run: the replay writes the sizes itself. kwok has no containers, so "ready" is a mark on the pod.
+The replay steers what the story leaves to chance. A scheduling gate holds a pod back until the story places it, a
+strongly weighted preference picks the node among those that the real filters allow, and the deletion cost picks the
+victims among pods that are equal. The replay also does the evictions of `kubectl drain` and writes the sizes of the
+autoscaler itself. At each point where the controllers are at rest it compares the whole state, and at the end it counts
+the ready endpoints, or opens every gate and checks that the drain or the rollout is still stuck.
+
+It cannot force the order of two controllers that act at the same moment, a budget that is out of date (`--races`),
+or a tie between victims of a preemption, which the scheduler breaks by start time.
+
+`node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
+the real control plane. @@REPLAY@@

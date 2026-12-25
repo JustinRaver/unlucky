@@ -236,7 +236,7 @@ export class Stepper {
   #createMissingPods(state: State): void {
     for (const workload of this.world.workloads) {
       const { kind } = workload.spec;
-      if ((kind !== 'Deployment' && kind !== 'ReplicaSet') || workload.quotas.length > 0) continue;
+      if ((kind !== 'Deployment' && kind !== 'ReplicaSet') || !workload.createsFreely) continue;
       const specs = this.offset(workload) + Word.Spec;
       for (let revision = 0; revision < this.world.revisions; revision++) {
         const wanted = state.head[specs + revision]!;

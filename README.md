@@ -1,64 +1,130 @@
 # unlucky
 
 Finds the shortest sequence of ordinary events (a rollout, a node drain, a node failure, an autoscaler) that
-takes a Kubernetes service down or leaves a drain or rollout stuck for ever. It searches all orders of these
-events on a model of the Kubernetes controllers, can repeat what it finds on a real control plane, and can look
-for the smallest change that prevents it.
+takes a Kubernetes service down or leaves a drain or rollout stuck for ever. Within the bounds that you give, it
+searches all orders of these events on a model of the Kubernetes controllers. It can repeat what it finds on a
+real control plane, and it can look for a small change that prevents it.
 
 ## Install and use
 
-Node.js 20 or newer. `replay` also needs Docker.
+Node.js 20 or newer. `replay` also needs Docker and downloads an image of about 600 MB.
 
 ```sh
-npx github:JustinRaver/unlucky ./k8s                           # files and folders
-helm template ./chart | npx github:JustinRaver/unlucky -       # a pipe
-npx github:JustinRaver/unlucky --from-context                  # nodes and objects of a cluster, read-only
-npx github:JustinRaver/unlucky fix ./k8s                       # also look for the smallest change
-npx github:JustinRaver/unlucky replay ./k8s                    # repeat it on a real control plane
+curl -LO https://github.com/JustinRaver/unlucky/releases/latest/download/unlucky.mjs
+
+node unlucky.mjs ./k8s                            # files and folders
+helm template ./chart | node unlucky.mjs -        # a pipe
+kubectl kustomize ./overlay | node unlucky.mjs -
+node unlucky.mjs --from-context                   # nodes and objects of a cluster, read-only
+node unlucky.mjs fix ./k8s                        # also look for the smallest change
+node unlucky.mjs replay ./k8s                     # repeat it on a real control plane
 ```
 
-For example, in `scenarios/11-scale-down-breaks-spread`:
+## What it assumes
+
+Without more options, the answer is about this:
+
+- **3 invented nodes in 3 zones with unlimited room.** Describe yours with `--nodes`, `--zones`, `--cpu` and
+  `--memory`, with a [cluster file](#cluster-file), or with `--from-context`.
+- **2 events, at most 1 of them a failure** (`--budget`, `--failures`), and one drain at a time (`--drains`).
+- **Up means one ready pod** (`--min`).
+- **Only the objects that you give.** An autoscaler or a budget that is not in the files does not exist.
+- **The scheduler places pods as its default scores prefer.** What needs another placement is marked with `~` and
+  does not change the exit code, unless you give `--any-placement`.
+
+The output repeats these bounds in one line. [docs/MODEL.md](docs/MODEL.md) says what is modelled and what is not.
+
+## Example
+
+`scenarios/11-scale-down-breaks-spread`:
 
 ```
-$ unlucky fix --allow scale-down,zone-failure --nodes 4 --zones 2 broken.yaml
-✗ Service/web can have 0 ready pods. It takes 2 ordinary events.
-  broken.yaml:25
-
-    start  web runs on node-b, node-c and node-d
-    1      the autoscaler scales Deployment/web from 3 to 2
-           … 1 more step of the controllers
-           the ReplicaSet deletes a pod of web on node-c   web 3/2 → 2/2
-    2      the zone of node-b and node-d fails   web 2/2 → 0/2
-
-Searched 343 states in 0.0 s: up to 2 events from {scale-down, zone-failure}, at most 1 failure, 4 nodes in 2 zones.
-
-Smallest fix that holds for Deployment/web (162 states, no way left; 4 cheaper combinations did not help)
-  - HorizontalPodAutoscaler/web: minReplicas: 3
-
-    apiVersion: autoscaling/v2
-    kind: HorizontalPodAutoscaler
-    metadata:
-      name: web
-    spec:
-      minReplicas: 3
+$ node unlucky.mjs fix --allow scale-down,zone-failure --nodes 4 --zones 2 broken.yaml
+@@EXAMPLE@@
 ```
 
-`unlucky --help` lists all options. The exit code is 0 when nothing was found, 1 when something was found, 2 for
-wrong input, 3 when the search stopped at its limit, and 4 when a replay went another way than the model.
+`--help` lists all options. The exit code is 0 when nothing was found, 1 when something was found, 2 for wrong
+input, 3 when the search stopped at its limit, and 4 when a replay went another way than the model.
 
-In GitHub Actions, `--format github` writes annotations on the lines of the manifests:
+"Smallest change" means the smallest among a fixed set of changes that unlucky knows, at most 3 at once: more
+replicas, other rollout limits, another budget, spread and affinity rules, limits of an autoscaler and the like.
+
+## GitHub Actions
 
 ```yaml
-- run: npx github:JustinRaver/unlucky --format github ./k8s
+- uses: actions/checkout@v5
+- uses: JustinRaver/unlucky@v1
+  with:
+    paths: k8s
+    args: --nodes 5
 ```
 
-The same engine runs in a browser: `import { check, parseManifests, defaultNodes } from 'unlucky'`.
+Findings become annotations on the lines of the manifests, and the job fails when there is one. To accept what is
+there today and fail only for something new, commit a baseline:
 
-## Measurements
+```sh
+node unlucky.mjs --nodes 5 --json k8s > unlucky-baseline.json
+```
 
-Comparison with a real control plane, Kubernetes v1.36.1, `npm run conformance -- --cases 1200`: 1,200 random
-cases, 5,951 settled states compared, 1,187 cases agree, 9 show a known difference, 0 another one, and 4 are too
-large to compare. See [docs/MODEL.md](docs/MODEL.md#comparison-with-a-real-control-plane).
+```yaml
+    args: --nodes 5 --baseline unlucky-baseline.json
+```
+
+A finding is in the baseline when the same thing goes wrong with the same object by the same kinds of events.
+
+## Cluster file
+
+```yaml
+nodes:
+  - name: general # with a count: general-1, general-2, …
+    count: 4
+    zones: [a, b] # in turn; or `zone: a` for all
+    cpu: 4
+    memory: 16Gi
+  - name: gpu
+    zone: a
+    cpu: 8
+    labels: { pool: gpu }
+    taints: ['gpu=yes:NoSchedule']
+```
+
+All fields are optional; `pods` and `ephemeral-storage` exist, too. Room that is not given has no limit, except that
+a node takes 110 pods. `Node` objects among the manifests work as well.
+
+## As a library
+
+The engine uses no Node.js module, so it also runs in a browser.
+
+```js
+import { check, defaultNodes, parseManifests, renderText } from 'unlucky';
+
+const manifests = parseManifests([{ name: 'web.yaml', text: yamlText }]);
+const report = check(manifests); // 3 invented nodes and the default options
+const strict = check(manifests, defaultNodes(5, 3), { model: { budget: 3 } });
+console.log(report.verdict, renderText(report, { color: false, verbose: false, all: false }));
+```
+
+A release also has `unlucky-web.mjs`, one file for a page: `analyse(yamlText, { nodes: 5, cpu: '4', fix: true })`
+returns `{ report, text }`, the object of `--json` and the printed text. `parseClusterFile(text, name)` reads a
+cluster file. [docs/JSON.md](docs/JSON.md) describes the report.
+
+## Evidence
+
+**Is every chain real?** `node bench/replay.ts` takes random manifests, lets the search find the smallest chains and
+repeats one of them on a control plane of Kubernetes v1.36.1. @@REPLAY@@ This control plane is
+[kwok](https://kwok.sigs.k8s.io): the real API server, scheduler and controllers, but no containers. The replay also
+steers it to follow the story: it chooses among the nodes that the scheduler allows, and among equal pods that a
+controller may delete.
+
+**Does the model allow what Kubernetes does?** `npm run conformance` runs random workloads and events on both and
+compares every settled state. @@CONF@@ See
+[docs/MODEL.md](docs/MODEL.md#comparison-with-a-real-control-plane).
+
+**Do the shortcuts of the search lose something?** `node bench/shortcuts.ts` compares them with one search of
+everything. @@SHORTCUTS@@
+
+**Do linters find the same?** `node bench/linters/run.mjs` gives the broken and the repaired version of the 16
+[scenarios](scenarios) to two linters. @@LINT@@
 
 Speed, `npm run bench`: a Deployment, a Service and a PodDisruptionBudget with `maxUnavailable: 1`, all default
 events, 2 events at most. "Spread over" is a hard topology spread constraint. Measured on a shared Mac under
@@ -89,13 +155,16 @@ then ends with exit code 3. A smaller `--budget` or fewer kinds of events with `
 
 - [docs/MODEL.md](docs/MODEL.md): what is modelled, what is not, and where the model and Kubernetes differ
 - [docs/JSON.md](docs/JSON.md): the JSON output
-- [scenarios/](scenarios): 16 known ways to lose a service, each with a repaired version
+- [scenarios/](scenarios): 16 known ways to lose a service, each with a repaired version. The options that each one
+  needs are in its `scenario.yaml`. Three repaired versions still show a finding on purpose, which `leaves` names there:
+  something has to wait, because the cluster is full or the new version is broken.
 
 ## Development
 
 ```sh
 npm install
 npm test                 # unit tests and scenarios
+npm run bundle           # dist/unlucky.mjs and dist/unlucky-web.mjs
 npm run conformance      # random cases against a real control plane, needs Docker
 npm run bench
 ```

@@ -4,15 +4,19 @@
 meaning; new fields can appear at any time. The types are in
 [`src/report/types.ts`](../src/report/types.ts), and `import { check } from 'unlucky'` returns the same object.
 
-| Field            | Meaning                                                                                                     |
-| ---------------- | ----------------------------------------------------------------------------------------------------------- |
-| `version`        | `1`                                                                                                         |
-| `verdict`        | `holds`: nothing found (exit code 0); `broken`: found something (1); `unfinished`: stopped at the limit (3) |
-| `findings[]`     | what can go wrong, fewest events first                                                                      |
-| `fixes[]`        | only with `unlucky fix`                                                                                     |
-| `bounds`         | what the search covered                                                                                     |
-| `notes[]`        | fields and kinds in the input that the model leaves out: `object`, `path`, `reason`, `source`               |
-| `skippedKinds[]` | kinds that cannot change availability in the model, with their `count`                                      |
+| Field            | Meaning                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `version`        | `1`                                                                                                                             |
+| `verdict`        | `holds`: nothing found that counts (exit code 0); `broken`: found something (1); `unfinished`: stopped at the limit (3)         |
+| `checked[]`      | the services, and the workloads without one, that the search checked: `kind`, `namespace`, `name`, `source`, `line`, `minReady` |
+| `findings[]`     | what can go wrong, fewest events first                                                                                          |
+| `fixes[]`        | only with `unlucky fix`                                                                                                         |
+| `bounds`         | what the search covered                                                                                                         |
+| `covered`        | the same in one sentence                                                                                                        |
+| `unfinished[]`   | what the limits left open: `workloads`, and `part` (`search`, `shared-room`, `unlikely-placements` or `blocked-drains`)         |
+| `notes[]`        | fields and kinds in the input that the model leaves out: `object`, `namespace`, `path`, `reason`, `source`                      |
+| `skippedKinds[]` | kinds that cannot change availability in the model, with their `count`                                                          |
+| `skippedFiles[]` | files in the folders without a Kubernetes object                                                                                |
 
 ## A finding
 
@@ -23,6 +27,9 @@ meaning; new fields can appear at any time. The types are in
 | `ready`, `minReady` | for an outage: ready pods at the end, and the minimum that was asked for                             |
 | `node`              | for a stuck drain: the node                                                                          |
 | `events`            | number of events on the way; the other steps follow by themselves                                    |
+| `onePod`            | the workload has one pod only, so one event is enough whatever the manifests say                     |
+| `unlikely`          | `null`, or why the way needs a placement that the scheduler avoids; such a finding does not count    |
+| `known`             | the baseline has the same finding; it does not count                                                 |
 | `trace`             | the way                                                                                              |
 | `likely`            | the shortest way on which the scheduler always takes a node that it likes best, if it is another one |
 | `why[]`             | sentences that explain why the end is what it is                                                     |
@@ -44,16 +51,22 @@ Kinds of steps that are events: `rollout`, `bad-rollout`, `drain`, `node-failure
 
 ## A fix
 
-| Field         | Meaning                                                             |
-| ------------- | ------------------------------------------------------------------- |
-| `workloads[]` | the workloads that the fix is for                                   |
-| `changes[]`   | what changes, in words; `null` when no combination of changes holds |
-| `patch`       | strategic merge patches in YAML                                     |
-| `tried`       | how many cheaper combinations were searched and failed              |
-| `states`      | size of the search that found no way with the fix                   |
+| Field         | Meaning                                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `workloads[]` | the workloads that the fix is for                                                                          |
+| `changes[]`   | what changes, in words; `null` when no combination of changes holds                                        |
+| `patch`       | strategic merge patches in YAML, one document for each object; empty when a patch would do harm on its way |
+| `steps[]`     | what to do by hand, in this order, for changes that are no patch                                           |
+| `rollouts[]`  | workloads that the fix makes roll out; the search covered these rollouts, too                              |
+| `onlyLikely`  | with the fix there are still ways, but only unlikely ones                                                  |
+| `complete`    | `false` when the limit ended the search for a fix                                                          |
+| `tried`       | how many cheaper combinations were searched and failed                                                     |
+| `states`      | size of the search that found no way with the fix                                                          |
 
 ## Bounds
 
-`states` and `transitions` that the search visited, `seconds`, `complete`, `maxStates`, `budget`,
-`failureBudget`, `events`, `races`, `nodes`, `zones` and `groups` (workloads that cannot influence each other are
-searched alone).
+`states` and `transitions` that the search visited, `seconds`, `complete`, and every option with an influence:
+`maxStates`, `maxSeconds`, `budget`, `failureBudget`, `events`, `parallelDrains`, `races`, `nodesReturn`,
+`drainedNodes` (`return`, `stay` or `leave`), `placement` (`likely-first`, `likely` or `any`), `nodes`, `zones`,
+`nodeSize`, `inventedNodes`, and `groups` (workloads that cannot influence each other are searched alone). The minimum of
+ready pods is in `checked[]`.

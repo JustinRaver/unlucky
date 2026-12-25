@@ -164,8 +164,10 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
         if (object.kind === 'Node') continue;
         const { name, namespace = '' } = object.metadata;
         await api.create(object, namespace).catch((error: unknown) => {
-          // A controller tries again when a quota refuses a pod; a Pod without a controller just does not exist.
-          const isRefused = object.kind === 'Pod' && error instanceof ApiError && error.status === 403;
+          // A controller tries again when the API server refuses a pod (403 for a quota, 422 for a request above the
+          // limit); a Pod without a controller just does not exist.
+          const isRefused =
+            object.kind === 'Pod' && error instanceof ApiError && [403, 422].includes(error.status);
           if (!isRefused) throw error;
           running.reference.refuse(name);
           running.strict.refuse(name);

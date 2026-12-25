@@ -77,7 +77,7 @@ function manageReplicas(stepper: Stepper, workload: ModelWorkload): void {
     const surplus = stepper.activeCount(current, kind) - current.head[specs + revision]!;
     if (surplus > 0) {
       deletePods(stepper, workload, kind, surplus);
-    } else if (surplus < 0 && workload.quotas.length > 0) {
+    } else if (surplus < 0 && !workload.createsFreely) {
       const room = stepper.quotaRoom(current, workload);
       if (room === 0) continue;
       const count = stepper.isQuotaContested(current, room) ? 1 : -surplus;

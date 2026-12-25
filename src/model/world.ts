@@ -47,6 +47,8 @@ export interface ModelWorkload {
   quotas: ModelQuota[];
   /** Why the API server rejects every pod of this workload. */
   rejection: string | null;
+  /** The API server accepts each of its pods, so it does not matter when a controller creates them. */
+  createsFreely: boolean;
 }
 
 export interface ModelService {
@@ -136,6 +138,7 @@ export function compileWorld(
       keepsTerminating: false,
       quotas: [],
       rejection: spec.template.rejection,
+      createsFreely: true,
     };
   });
 
@@ -181,6 +184,7 @@ export function compileWorld(
   for (const workload of workloads) {
     workload.quotas = quotas.filter((quota) => quota.spec.namespace === workload.spec.namespace);
     workload.rejection ??= missingRequest(workload);
+    workload.createsFreely = workload.quotas.length === 0 && workload.rejection === null;
     const own = kinds.map((_, kind) => kind).filter((kind) => kinds[kind]!.workload === workload.index);
     workload.keepsTerminating =
       contention ||
