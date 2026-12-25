@@ -6,12 +6,17 @@ import { parseArgs } from 'node:util';
 import { parseManifests } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
-import { compileWorld } from '../src/model/world.ts';
+import { compileWorld, type World } from '../src/model/world.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../src/replay/cluster.ts';
 import { Driver, observe } from '../src/replay/driver.ts';
 import type { Everything } from '../src/replay/unfinished.ts';
 import { clusterNode, clusterObjects, versionMarks } from '../src/replay/objects.ts';
-import { snapshotOfCluster, snapshotOfModel, type Snapshot } from '../src/replay/snapshot.ts';
+import {
+  comparableBudgets,
+  snapshotOfCluster,
+  snapshotOfModel,
+  type Snapshot,
+} from '../src/replay/snapshot.ts';
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { Reference } from './reference.ts';
 
@@ -43,10 +48,10 @@ class Running {
   late = 0;
   report = '';
   /**
-   * Known difference: the controller of budgets does not watch the size of a workload, only its pods. When a
-   * quota refuses the new pods, nothing tells it that the size changed, and the status stays as it was.
+   * Known difference: the controller of budgets does not watch the size of a workload, only its pods. A new size
+   * that changes no pod at once leaves the status as it was, computed for the old size.
    */
-  differsOnlyInBudgets = false;
+  hasOldBudget = false;
 
   /**
    * Known difference: the quota controller adds up the pods of its cache. When it misses a pod that has just been
@@ -55,7 +60,7 @@ class Running {
   exceedsQuota = false;
 
   get verdictOnDifference(): Outcome {
-    return this.differsOnlyInBudgets || this.exceedsQuota ? 'known' : 'different';
+    return this.hasOldBudget || this.exceedsQuota ? 'known' : 'different';
   }
 
   constructor(own: Case) {
@@ -108,8 +113,9 @@ class Running {
     });
     const withoutBudgets = (snapshot: Snapshot) =>
       snapshot.filter((line) => !line.startsWith('PodDis')).join();
-    this.differsOnlyInBudgets =
-      this.world.quotas.length > 0 && allowed.some((own) => withoutBudgets(own) === withoutBudgets(seen));
+    this.hasOldBudget =
+      hasOldBudget(this.world, everything) &&
+      allowed.some((own) => withoutBudgets(own) === withoutBudgets(seen));
     return false;
   }
 }
@@ -161,6 +167,30 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   }
   for (const running of all) running.outcome ??= 'same';
   return all;
+}
+
+/** Whether the status of a budget belongs to another size than the one that its workloads have now. */
+function hasOldBudget(
+  world: World,
+  { budgets, deployments, statefulSets, replicaSets }: Everything,
+): boolean {
+  const scaled = [...deployments, ...statefulSets, ...replicaSets];
+  return comparableBudgets(world).some(({ spec, kinds }) => {
+    if (spec.maxUnavailable === null && !spec.minAvailable?.percent) return false;
+    const own = world.workloads.filter(({ index }) =>
+      world.kinds.some(({ workload }, kind) => workload === index && kinds[kind] === 1),
+    );
+    const size = own.reduce((total, { spec: { kind, namespace, name } }) => {
+      const object = scaled.find(
+        (one) => one.kind === kind && one.metadata.namespace === namespace && one.metadata.name === name,
+      );
+      return total + Number(object?.spec?.replicas ?? 0);
+    }, 0);
+    const budget = budgets.find(
+      ({ metadata }) => metadata.namespace === spec.namespace && metadata.name === spec.name,
+    );
+    return Number(budget?.status?.expectedPods ?? 0) !== size;
+  });
 }
 
 /**

@@ -25,7 +25,7 @@ export interface Arguments {
   version: boolean;
 }
 
-/** Enough for 10 replicas that spread over 10 nodes; more needs too much memory for a check in a pipeline. */
+/** About 1.5 GB of memory. Ten replicas with a hard spread over ten nodes need twice as many states. */
 const MAX_STATES = 8_000_000;
 
 export const HELP = `unlucky finds the unluckiest day that your Kubernetes manifests can have.

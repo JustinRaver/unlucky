@@ -78,6 +78,7 @@ export class Stepper {
   /** What follows without a choice and without a way to notice the delay. */
   settle(state: State): void {
     this.#createMissingPods(state);
+    this.#completeRollouts(state);
     if (this.world.options.races) this.#raiseBudgets(state);
   }
 
@@ -244,6 +245,32 @@ export class Stepper {
         const missing = wanted - this.activeCount(state, podKind);
         for (let i = 0; i < missing; i++) state.add(this.codec.pack(podKind, -1, Phase.Unscheduled));
       }
+    }
+  }
+
+  /**
+   * With a partition the old version stays the current one, until all pods happen to run the new version; a size
+   * of 0 is enough for that. https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_set_utils.go completeRollingUpdate
+   */
+  #completeRollouts(state: State): void {
+    for (const workload of this.world.workloads) {
+      const { kind, partition, strategy } = workload.spec;
+      if (kind !== 'StatefulSet' || partition === 0 || strategy === 'OnDelete') continue;
+      const at = this.offset(workload);
+      const target = state.head[at + Word.Target]!;
+      if (state.head[at + Word.Current] === target) continue;
+      let pods = 0;
+      let updated = 0;
+      for (let i = 0; i < state.count; i++) {
+        const pod = state.pods[i]!;
+        if (this.workloadOf(pod) !== workload) continue;
+        pods++;
+        const phase = this.codec.phase(pod);
+        const isReady = phase === Phase.Ready || phase === Phase.Available;
+        if (isReady && this.world.kinds[this.codec.kind(pod)]!.revision === target) updated++;
+      }
+      const wanted = state.head[at + Word.Replicas]!;
+      if (pods === wanted && updated === wanted) state.head[at + Word.Current] = target;
     }
   }
 

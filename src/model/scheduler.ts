@@ -29,7 +29,7 @@ export class Scheduler {
   #repelled: Uint8Array[] = [];
   #company: Uint8Array[] = [];
   #anyCompany = false;
-  #spread: { counts: Int32Array; minimum: number }[] = [];
+  #spread: { counts: Int32Array; onNode: Int32Array; minimum: number }[] = [];
 
   constructor(world: World, codec: Codec) {
     this.#world = world;
@@ -145,6 +145,7 @@ export class Scheduler {
     const { constraint, domains, domainCount, counted, matches } = rule;
     const nodes = this.#world.nodes.length;
     const counts = new Int32Array(domainCount);
+    const onNode = new Int32Array(nodes);
     const eligible = new Uint8Array(domainCount);
     const takesPart = (node: number) => {
       if (counted[node] === 0) return false;
@@ -162,7 +163,9 @@ export class Scheduler {
       const node = this.#codec.node(pod);
       const phase = this.#codec.phase(pod);
       if (node < 0 || removed?.[i] || phase === Phase.Unscheduled || phase === Phase.Terminating) continue;
-      if (matches[this.#codec.kind(pod)] && takesPart(node)) counts[domains[node]!]!++;
+      if (!matches[this.#codec.kind(pod)] || !takesPart(node)) continue;
+      counts[domains[node]!]!++;
+      onNode[node]!++;
     }
     let minimum = Infinity;
     let eligibleDomains = 0;
@@ -171,13 +174,19 @@ export class Scheduler {
       eligibleDomains++;
       minimum = Math.min(minimum, counts[domain]!);
     }
-    return { counts, minimum: eligibleDomains < constraint.minDomains ? 0 : minimum };
+    return { counts, onNode, minimum: eligibleDomains < constraint.minDomains ? 0 : minimum };
   }
 
   #keepsSpread(rule: SpreadRule, index: number, node: number): boolean {
     const domain = rule.domains[node]!;
     if (domain < 0) return false;
-    const { counts, minimum } = this.#spread[index]!;
+    const { counts, onNode, minimum } = this.#spread[index]!;
+    const { workloads, kinds } = this.#world;
+    if (workloads[kinds[this.#kind]!.workload]!.spec.kind === 'DaemonSet' && rule.constraint.honorAffinity) {
+      // The controller ties each pod to its node with a node affinity, so no other node takes part in the count.
+      const lowest = rule.constraint.minDomains > 1 ? 0 : onNode[node]!;
+      return onNode[node]! + Number(rule.selfMatch) - lowest <= rule.constraint.maxSkew;
+    }
     return counts[domain]! + Number(rule.selfMatch) - minimum <= rule.constraint.maxSkew;
   }
 }

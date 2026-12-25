@@ -199,3 +199,14 @@ test('preemptionPolicy Never waits', () => {
   const urgent = workload('urgent', {}, { priorityClassName: 'high', ...requests('1') });
   assert.deepEqual(victims([classes, urgent, workload('free', {}, requests('1'))], nodes, [[1, 0]], 0), []);
 });
+
+test('a DaemonSet pod counts only its own node for the spread, unless nodeAffinityPolicy is Ignore', () => {
+  const daemon = (rule: Json) => workload('web', {}, spread({ minDomains: 3, ...rule }), 'DaemonSet');
+  const nodes = defaultNodes(3, 2);
+  const pods: [number, number][] = [
+    [0, 0],
+    [0, 1],
+  ];
+  assert.ok(feasible([daemon({})], nodes, pods).includes(2));
+  assert.deepEqual(feasible([daemon({ nodeAffinityPolicy: 'Ignore' })], nodes, pods), []);
+});

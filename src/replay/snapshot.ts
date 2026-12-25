@@ -54,7 +54,7 @@ export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
  * When two budgets select a pod, a change of the pod wakes up only one of them (disruption.go getPdbForPod),
  * so the status of the other one is old. It does not matter: the eviction API refuses such a pod anyway.
  */
-function comparableBudgets({ budgets, budgetsOfKind }: World): ModelBudget[] {
+export function comparableBudgets({ budgets, budgetsOfKind }: World): ModelBudget[] {
   return budgets.filter((_, index) => !budgetsOfKind.some((own) => own.length > 1 && own.includes(index)));
 }
 
