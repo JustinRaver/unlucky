@@ -24,13 +24,13 @@ import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { explainDifference, type Known } from './known.ts';
 import { endpointLine, Reference } from './reference.ts';
 
+/** After these a workload can have another size; an autoscaler goes back to the size from the manifest at a rollout. */
+const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout']);
+
 /**
  * The cases share a cluster, so a case can lose all of its nodes while others are still ready, and only without any
  * ready node Kubernetes stops its evictions. This node stands for the others; no pod of a case may go there.
  */
-/** After these a workload can have another size; an autoscaler goes back to the size from the manifest at a rollout. */
-const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout']);
-
 const OUTSIDER = { ...defaultNodes(1, 1)[0]!, name: 'outsider', invented: false };
 
 const MAX_MODEL_STATES = 300_000;
