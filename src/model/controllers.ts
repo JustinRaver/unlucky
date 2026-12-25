@@ -188,6 +188,7 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
     // Room and rules between pods do not matter here: a pod that does not fit waits for its node.
     const eligible =
       rules.allowedNodes[node] === 1 &&
+      (stepper.flags(node) & NodeFlag.Gone) === 0 &&
       (rules.toleratesUnreachable || (stepper.flags(node) & NodeFlag.Detected) === 0);
     return { eligible, pods: [], terminating: false };
   });
@@ -248,7 +249,8 @@ function scheduleSteps(stepper: Stepper): void {
     if (world.pools.length > 0) nodes = nodes.filter((node) => stepper.isDistinct(node));
     if (filter.preferredNodes) nodes = preferredNodes(world, codec, current, kind, nodes);
     for (const node of nodes) {
-      stepper.begin().pods[index] = codec.pack(kind, node, Phase.Bound);
+      const placed = codec.pack(kind, node, Phase.Bound);
+      stepper.begin().pods[index] = stepper.flags(node) & NodeFlag.Draining ? codec.asLate(placed) : placed;
       stepper.commit(Step.Schedule, pod, node);
     }
   });

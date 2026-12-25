@@ -1,4 +1,5 @@
 import { HOSTNAME, ZONE } from '../manifest/cluster.ts';
+import { nodeFields, unmetNodeRule } from '../manifest/invented.ts';
 import { matches, selectorFromLabels, type Labels, type Selector } from '../manifest/selector.ts';
 import type {
   NodeSpec,
@@ -128,7 +129,7 @@ export function compileScheduling(
     const matchesAll = Uint8Array.from(pods, (_, other) =>
       Number(attraction.every((rule) => rule.matches[other] === 1)),
     );
-    const nodeAllowed = nodes.map((node) => nodeMatches(template, node));
+    const nodeAllowed = nodes.map((node) => unmetNodeRule(template, node) === null);
     const defaultSpread = (): SpreadRule[] =>
       DEFAULT_SPREAD.map(({ maxSkew, topologyKey }) => ({
         constraint: { ...SOFT_CONSTRAINT, maxSkew, topologyKey },
@@ -232,20 +233,7 @@ function mergeByTopology(rules: AffinityRule[]): AffinityRule[] {
   return [...merged.values()];
 }
 
-function nodeFields(node: NodeSpec): Labels {
-  return { ...node.labels, 'metadata.name': node.name };
-}
-
-function nodeMatches(template: PodTemplate, node: NodeSpec): boolean {
-  const fields = nodeFields(node);
-  return (
-    matches(selectorFromLabels(template.nodeSelector), node.labels) &&
-    (template.nodeAffinity === null ||
-      template.nodeAffinity.some((requirements) => matches(requirements, fields)))
-  );
-}
-
-function toleratesHardTaints(template: PodTemplate, node: NodeSpec): boolean {
+export function toleratesHardTaints(template: PodTemplate, node: NodeSpec): boolean {
   return node.taints.every(
     (taint) => taint.effect === 'PreferNoSchedule' || tolerates(template.tolerations, taint),
   );

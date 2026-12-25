@@ -145,7 +145,7 @@ export class Stepper {
       state.removeAt(index);
       return;
     }
-    state.pods[index] = this.codec.pack(this.codec.kind(pod), this.codec.node(pod), Phase.Terminating);
+    state.pods[index] = this.codec.withPhase(pod, Phase.Terminating);
   }
 
   /** What the eviction API and the scheduler see; it can be out of date only when races are on. */
@@ -165,7 +165,7 @@ export class Stepper {
 
   /** How many more pods of the workload the quotas of its namespace accept. */
   quotaRoom(state: State, workload: ModelWorkload): number {
-    if (workload.rejectedByQuota !== null) return 0;
+    if (workload.rejection !== null) return 0;
     let room = Infinity;
     for (const quota of workload.quotas) {
       this.world.resourceNames.forEach((name, resource) => {

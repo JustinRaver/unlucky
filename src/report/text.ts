@@ -1,5 +1,6 @@
 import type { Fix } from '../fix/search.ts';
 import type { Finding, Report, StoryStep, StoryTrace } from './types.ts';
+import { describeBounds } from './bounds.ts';
 import { count, listOf } from './words.ts';
 
 export interface TextOptions {
@@ -40,14 +41,14 @@ export function renderText(report: Report, options: TextOptions): string {
   const paint = new Painter(options.color);
   const parts = report.findings.map((finding) => renderFinding(finding, options, paint));
   if (report.verdict === 'holds') {
-    parts.push(`${paint.good('✓')} ${paint.bold('No unlucky day found.')} ${boundsText(report)}`);
+    parts.push(`${paint.good('✓')} ${paint.bold('No unlucky day found.')} ${describeBounds(report)}`);
   } else if (report.verdict === 'unfinished') {
     parts.push(
       `${paint.warn('?')} ${paint.bold('Not finished.')} The search found nothing, but it stopped at its limit of ` +
-        `${number(report.bounds.maxStates)} states. Raise --max-states or lower --budget.\n  ${boundsText(report)}`,
+        `${number(report.bounds.maxStates)} states. Raise --max-states or lower --budget.\n  ${describeBounds(report)}`,
     );
   } else {
-    parts.push(paint.dim(boundsText(report)));
+    parts.push(paint.dim(describeBounds(report)));
   }
   parts.push(...(report.fixes ?? []).map((fix) => renderFix(fix, paint)));
   const notes = renderNotes(report);
@@ -162,16 +163,6 @@ function effectText({ effects }: StoryStep, paint: Painter): string {
     return after < before ? paint.bad(text) : paint.good(text);
   });
   return `   ${texts.join(', ')}`;
-}
-
-/** The bounds of the claim: what "no way" means. */
-function boundsText({ bounds }: Report): string {
-  const { states, seconds, budget, failureBudget, events, races, nodes, zones, complete } = bounds;
-  return (
-    `Searched ${number(states)} states in ${seconds.toFixed(1)} s${complete ? '' : ' (incomplete)'}: ` +
-    `up to ${count(budget, 'event')} from {${events.join(', ')}}, at most ${count(failureBudget, 'failure')}, ` +
-    `${count(nodes, 'node')} in ${count(zones, 'zone')}${races ? ', with races between controllers' : ''}.`
-  );
 }
 
 function renderNotes({ notes, skippedKinds }: Report): string {

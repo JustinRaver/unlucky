@@ -16,6 +16,7 @@ const REFUSALS: Record<Refusal, string> = {
   [Refusal.Spread]: 'would break its topology spread constraint',
   [Refusal.Affinity]: 'has none of the pods that its pod affinity requires',
   [Refusal.AntiAffinity]: 'is refused by required pod anti-affinity',
+  [Refusal.Gone]: 'is gone',
 };
 
 /** Says what blocks what in a state. */
@@ -61,7 +62,7 @@ export class Explainer {
       if (!(state.head[codec.layout.node + n]! & NodeFlag.Draining)) return;
       this.#eachGroup(state, (pod, amount) => {
         const phase = codec.phase(pod);
-        if (codec.node(pod) !== n || phase === Phase.Unscheduled) return;
+        if (codec.node(pod) !== n || phase === Phase.Unscheduled || codec.isLate(pod)) return;
         if (this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet') return;
         const who = this.#narrator.podName(state, pod);
         if (phase === Phase.Terminating) {
@@ -198,13 +199,9 @@ export class Explainer {
   }
 
   #whyFewer(state: State, workload: ModelWorkload, missing: number): string[] {
-    const { spec, rejectedByQuota } = workload;
+    const { spec, rejection } = workload;
     const name = `${spec.kind}/${spec.name}`;
-    if (rejectedByQuota) {
-      return [
-        `A ResourceQuota limits ${rejectedByQuota}, but the pods of ${name} do not request any, so the API server rejects them.`,
-      ];
-    }
+    if (rejection) return [`The API server rejects the pods of ${name}: ${rejection}.`];
     if (workload.quotas.length > 0 && this.#stepper.quotaRoom(state, workload) === 0) {
       const names = workload.quotas.map((quota) => `ResourceQuota/${quota.spec.name}`);
       return [`${listOf(names)} is used up, so ${count(missing, 'pod')} of ${name} cannot be created.`];

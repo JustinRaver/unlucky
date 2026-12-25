@@ -1,10 +1,20 @@
 import type { Json } from './access.ts';
 
 /** `true`: the model uses it or it cannot change availability. A text: the reason why the model differs. */
-type FieldRule = true | string | FieldTree;
+type FieldRule = true | string | FieldTree | Unless;
 interface FieldTree {
   /** `*` is the rule for all fields that the tree does not name. */
   [field: string]: FieldRule;
+}
+
+/** The model does the same as Kubernetes as long as the field has its usual value. */
+class Unless {
+  readonly usual: string;
+  readonly reason: string;
+  constructor(usual: string, reason: string) {
+    this.usual = usual;
+    this.reason = reason;
+  }
 }
 
 const labelSelector: FieldTree = { matchLabels: true, matchExpressions: true };
@@ -127,13 +137,15 @@ const podSpec: FieldTree = {
   volumes: { persistentVolumeClaim: VOLUME_CLAIM, ephemeral: VOLUME_CLAIM, '*': true },
   hostNetwork: HOST_PORT,
   runtimeClassName: 'the overhead and node selector of a RuntimeClass are not modelled',
-  schedulerName: 'the model assumes the default scheduler',
+  schedulerName: new Unless('default-scheduler', 'the model assumes the default scheduler'),
   schedulingGates: 'the model assumes that somebody removes the gates at once',
   readinessGates: 'the model treats a readiness gate as a part of the readiness probe',
   activeDeadlineSeconds: 'the model does not end pods after a deadline',
   resourceClaims: 'dynamic resource allocation is not modelled; the scheduler of the model ignores the claim',
   resources: 'requests at pod level are not modelled; the model adds up the requests of the containers',
 };
+
+const PER_NODE = 'the model counts ready pods in the whole cluster, not per node';
 
 const podTemplate: FieldTree = { metadata, spec: podSpec };
 
@@ -189,7 +201,7 @@ export const KNOWN_FIELDS: Record<string, FieldTree> = {
         type: true,
         rollingUpdate: {
           maxUnavailable: true,
-          maxSurge: 'the model replaces the pods of a DaemonSet without surge',
+          maxSurge: 'the model has no surge for a DaemonSet, so it leaves out the rollouts of this one',
         },
       },
       minReadySeconds: true,
@@ -209,8 +221,8 @@ export const KNOWN_FIELDS: Record<string, FieldTree> = {
       ipFamilyPolicy: true,
       sessionAffinity: true,
       sessionAffinityConfig: true,
-      externalTrafficPolicy: 'the model counts ready pods in the whole cluster, not per node',
-      internalTrafficPolicy: 'the model counts ready pods in the whole cluster, not per node',
+      externalTrafficPolicy: new Unless('Cluster', PER_NODE),
+      internalTrafficPolicy: new Unless('Cluster', PER_NODE),
       trafficDistribution: true,
       publishNotReadyAddresses: 'the model counts only pods that are ready',
       loadBalancerIP: true,
@@ -244,6 +256,18 @@ export const KNOWN_FIELDS: Record<string, FieldTree> = {
     },
     status: true,
   },
+  LimitRange: {
+    spec: {
+      limits: {
+        type: true,
+        default: true,
+        defaultRequest: true,
+        min: true,
+        max: true,
+        maxLimitRequestRatio: true,
+      },
+    },
+  },
   PriorityClass: { value: true, globalDefault: true, description: true, preemptionPolicy: true },
   Namespace: { spec: true, status: true },
   Node: {
@@ -259,7 +283,6 @@ export const KINDS_NOT_MODELLED: Record<string, string> = {
   Job: 'the model has no Jobs; their pods take room on the nodes that the model does not count',
   CronJob: 'the model has no Jobs; their pods take room on the nodes that the model does not count',
   ReplicationController: 'the model has no ReplicationControllers',
-  LimitRange: 'default requests from a LimitRange are not modelled',
   VerticalPodAutoscaler: 'the model does not change requests',
   ScaledObject: 'the model knows only the HorizontalPodAutoscaler',
   Rollout: 'the model has no Argo Rollouts',
@@ -274,8 +297,10 @@ export function findUnknownFields(kind: string, object: Json): { path: string; r
 function walk(value: Json, rule: FieldRule, path: string, found: { path: string; reason: string }[]): void {
   // Zero and false say in words what the default says anyway.
   if (rule === true || value === null || value === 0 || value === false) return;
-  if (typeof rule === 'string') {
-    if (!found.some((entry) => entry.path === path)) found.push({ path, reason: rule });
+  if (rule instanceof Unless && value === rule.usual) return;
+  if (typeof rule === 'string' || rule instanceof Unless) {
+    const reason = typeof rule === 'string' ? rule : rule.reason;
+    if (!found.some((entry) => entry.path === path)) found.push({ path, reason });
     return;
   }
   if (Array.isArray(value)) {

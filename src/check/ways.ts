@@ -1,5 +1,5 @@
 import type { Manifests, NodeSpec } from '../manifest/types.ts';
-import { initialStates } from '../model/initial.ts';
+import { initialStates, type InitialStates } from '../model/initial.ts';
 import type { ModelOptions } from '../model/options.ts';
 import { reduceCluster } from '../model/reduce.ts';
 import type { State } from '../model/state.ts';
@@ -13,14 +13,14 @@ import {
   type SearchLimits,
   type SearchResult,
 } from '../search/search.ts';
+import type { Allowance } from './allowance.ts';
 import { rebuildTrace, type Trace } from '../search/trace.ts';
 
-export interface SearchOptions {
+export interface GroupOptions {
   model: ModelOptions;
-  /** Limit for each search; there is one search per independent group of workloads. */
-  maxStates: number;
   /** Let the scheduler take only nodes that its default scoring likes best. */
   likelyOnly: boolean;
+  allowance: Allowance;
 }
 
 /** A shortest way to break one property, with the stepper that explains its states. */
@@ -48,23 +48,30 @@ const LIKELY_STATES = 200_000;
 export class GroupSearch {
   readonly #manifests: Manifests;
   readonly #nodes: NodeSpec[];
-  readonly #options: SearchOptions;
+  readonly #options: GroupOptions;
   states = 0;
   transitions = 0;
 
-  constructor(manifests: Manifests, nodes: NodeSpec[], options: SearchOptions) {
+  constructor(manifests: Manifests, nodes: NodeSpec[], options: GroupOptions) {
     this.#manifests = manifests;
     this.#nodes = nodes;
     this.#options = options;
   }
 
+  /** The workloads as `Kind/name`. */
+  get names(): string[] {
+    return this.#manifests.workloads.map(({ kind, name }) => `${kind}/${name}`);
+  }
+
   /** `stopAtFirst` answers only whether there is a way at all. */
   run(stopAtFirst = false): GroupResult {
     const full = this.#fullStepper(this.#options.likelyOnly);
-    const start = initialStates(full);
+    const start = this.#start(full);
+    if (!start.complete) return { ways: [], cannotStart: null, ...this.#totals(false) };
     if (start.states.length === 0) {
-      const cannotStart = start.stuck ? { stepper: full, state: start.stuck } : null;
-      return { ways: [], cannotStart, ...this.#totals(true) };
+      // Taking the best node each time can lead to a dead end that another choice avoids.
+      const stuck = this.#options.likelyOnly ? this.#start(this.#fullStepper(false)).stuck : start.stuck;
+      return { ways: [], cannotStart: stuck && { stepper: full, state: stuck }, ...this.#totals(true) };
     }
     const reduced = this.#options.likelyOnly ? null : this.#reducedStepper(full);
     const limits = this.#limits({ stopAtFirst });
@@ -110,14 +117,15 @@ export class GroupSearch {
   findLikely(property: Property): Way | null {
     const stepper = this.#fullStepper(true);
     const traps = property.kind !== 'outage';
-    const maxStates = Math.min(LIKELY_STATES, this.#options.maxStates);
+    const maxStates = Math.min(LIKELY_STATES, this.#options.allowance.states);
     const result = this.#search(stepper, this.#limits({ traps, maxStates, target: property }));
     return waysOf(stepper, result, property)[0] ?? null;
   }
 
   #limits(changes: Partial<SearchLimits>): SearchLimits {
     return {
-      maxStates: this.#options.maxStates,
+      maxStates: this.#options.allowance.states,
+      mayContinue: this.#options.allowance.hasTime,
       maxEvents: this.#options.model.budget,
       traps: true,
       stopAtFirst: false,
@@ -125,11 +133,19 @@ export class GroupSearch {
     };
   }
 
-  #search(stepper: Stepper, limits: SearchLimits, initial = initialStates(stepper).states): SearchResult {
-    const result = new Search(stepper, limits).run(initial);
+  /** The number of placements can be far too large already, so the limits hold here, too. */
+  #start(stepper: Stepper): InitialStates {
+    const { allowance } = this.#options;
+    return initialStates(stepper, (visited) => visited <= allowance.states && allowance.hasTime());
+  }
+
+  #search(stepper: Stepper, limits: SearchLimits, initial?: State[]): SearchResult {
+    const start = initial ? { states: initial, complete: true } : this.#start(stepper);
+    const result = new Search(stepper, limits).run(start.states);
     this.states += result.states;
     this.transitions += result.transitions;
-    return result;
+    this.#options.allowance.spend(result.states);
+    return { ...result, complete: result.complete && start.complete };
   }
 
   #fullStepper(preferredNodes: boolean): Stepper {

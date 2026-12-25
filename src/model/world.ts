@@ -3,6 +3,7 @@ import { InputError } from '../manifest/errors.ts';
 import { matches, selectorFromLabels, type Labels } from '../manifest/selector.ts';
 import type {
   Autoscaler,
+  ContainerResources,
   DisruptionBudget,
   Manifests,
   NodeSpec,
@@ -13,7 +14,7 @@ import type {
   Toleration,
   Workload,
 } from '../manifest/types.ts';
-import { resolveFenceposts } from './deployment.ts';
+import { canFillNode, canStarve, type Cluster } from './capacity.ts';
 import type { ModelOptions } from './options.ts';
 import type { Pool } from './reduce.ts';
 import { compileScheduling, matchesTaint, type SchedulingRules } from './scheduling.ts';
@@ -44,8 +45,8 @@ export interface ModelWorkload {
   /** Terminating pods of the other workloads leave the state at once, because nothing can observe them. */
   keepsTerminating: boolean;
   quotas: ModelQuota[];
-  /** The quota needs a request that the pod template does not have, so the API server rejects every pod. */
-  rejectedByQuota: string | null;
+  /** Why the API server rejects every pod of this workload. */
+  rejection: string | null;
 }
 
 export interface ModelService {
@@ -80,6 +81,8 @@ export interface World {
   room: Float64Array;
   /** Whether the pods can ever fill a node. */
   contention: boolean;
+  /** Whether other pods can ever take the room on all nodes where a pod may go. */
+  starvation: boolean;
   /** Whether a placement can ever be refused for another reason than a taint or a label. */
   constrainedPlacement: boolean;
   revisions: number;
@@ -132,7 +135,7 @@ export function compileWorld(
       unreachableSeconds: unreachableSeconds(spec),
       keepsTerminating: false,
       quotas: [],
-      rejectedByQuota: null,
+      rejection: spec.template.rejection,
     };
   });
 
@@ -164,10 +167,20 @@ export function compileWorld(
       ),
     ),
   );
-  const contention = canFill(workloads, nodes.length, resourceNames.length, room);
+  const zoneOfNode = zoneIndexes(nodes, pools);
+  const cluster: Cluster = {
+    workloads,
+    rules: workloads.map(({ firstKind }) => rules[firstKind]!),
+    nodes: nodes.length,
+    largestZone: Math.max(...countEach(zoneOfNode)),
+    room,
+    resources: resourceNames.length,
+    options,
+  };
+  const contention = canFillNode(cluster);
   for (const workload of workloads) {
     workload.quotas = quotas.filter((quota) => quota.spec.namespace === workload.spec.namespace);
-    workload.rejectedByQuota = missingRequest(workload);
+    workload.rejection ??= missingRequest(workload);
     const own = kinds.map((_, kind) => kind).filter((kind) => kinds[kind]!.workload === workload.index);
     workload.keepsTerminating =
       contention ||
@@ -185,17 +198,16 @@ export function compileWorld(
   return {
     options,
     nodes,
-    zoneOfNode: zoneIndexes(nodes, pools),
+    zoneOfNode,
     workloads,
     kinds,
     rules,
     services: manifests.services.map((spec) => ({
       spec,
-      minReady:
-        options.minReady.get(`${spec.namespace}/${spec.name}`) ??
-        options.minReady.get(spec.name) ??
-        options.defaultMinReady,
-      kinds: select(spec.namespace, (own) => matches(selectorFromLabels(spec.selector), own)),
+      minReady: minimumOf(spec, options),
+      kinds: spec.standsFor
+        ? Uint8Array.from(kinds, ({ workload }) => Number(isSameWorkload(workloads[workload]!.spec, spec)))
+        : select(spec.namespace, (own) => matches(selectorFromLabels(spec.selector), own)),
     })),
     budgets,
     quotas,
@@ -205,6 +217,7 @@ export function compileWorld(
     resourceNames,
     room,
     contention,
+    starvation: contention && canStarve(cluster),
     constrainedPlacement:
       contention ||
       rules.some((rule) => rule.repelledBy.length + rule.attractedTo.length + rule.hardSpread.length > 0),
@@ -221,6 +234,20 @@ export function compileWorld(
       (_, node) => pools.find((pool) => pool.holder === node || pool.members.includes(node)) ?? null,
     ),
   };
+}
+
+export function minimumOf({ namespace, name }: Service, { minReady, defaultMinReady }: ModelOptions): number {
+  return minReady.get(`${namespace}/${name}`) ?? minReady.get(name) ?? defaultMinReady;
+}
+
+function isSameWorkload({ kind, namespace, name }: Workload, service: Service): boolean {
+  return kind === service.standsFor && namespace === service.namespace && name === service.name;
+}
+
+function countEach(values: Int16Array): number[] {
+  const amounts: number[] = [];
+  for (const value of values) amounts[value] = (amounts[value] ?? 0) + 1;
+  return amounts;
 }
 
 export function kindOf(workload: ModelWorkload, revision: number, ordinal = 0): number {
@@ -328,32 +355,22 @@ function toVector(requests: Resources, names: string[]): Float64Array {
 
 /** A node that does not list one of these has no limit in the model; any other resource it does not have. */
 function isCore(name: string): boolean {
-  return name === 'pods' || name === 'cpu' || name === 'memory';
+  return CORE.has(name);
 }
 
-/** Old, new and terminating pods can be on one node together, so count each workload three times. */
-const MAX_GENERATIONS = 3;
+const CORE = new Set(['pods', 'cpu', 'memory', 'ephemeral-storage']);
 
-function canFill(workloads: ModelWorkload[], nodes: number, resources: number, room: Float64Array): boolean {
-  for (let resource = 0; resource < resources; resource++) {
-    let demand = 0;
-    for (const { spec, replicaChoices, requests } of workloads) {
-      const most = Math.max(...replicaChoices, spec.replicas);
-      const surge = spec.kind === 'Deployment' ? resolveFenceposts(spec, most)[0] : 0;
-      demand += requests[resource]! * (most + surge) * MAX_GENERATIONS;
-    }
-    for (let node = 0; node < nodes; node++) {
-      if (demand > room[node * resources + resource]!) return true;
-    }
-  }
-  return false;
-}
-
-/** https://kubernetes.io/docs/concepts/policy/resource-quotas/#requests-vs-limits */
-function missingRequest(workload: ModelWorkload): string | null {
-  for (const { spec } of workload.quotas) {
+/**
+ * Each container has to name the resources that a quota limits, init containers too, and zero is an answer:
+ * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/quota/v1/evaluator/core/pods.go Constraints
+ */
+function missingRequest({ quotas, spec }: ModelWorkload): string | null {
+  const misses = ({ requests }: ContainerResources, name: string) => !(name in requests);
+  for (const quota of quotas) {
     for (const name of ['cpu', 'memory']) {
-      if (name in spec.hard && !workload.spec.template.requests[name]) return name;
+      const container = spec.template.containers.find((own) => misses(own, name));
+      if (!(name in quota.spec.hard) || !container) continue;
+      return `ResourceQuota/${quota.spec.name} limits ${name}, but the container ${container.name} does not request any`;
     }
   }
   return null;
@@ -364,7 +381,7 @@ function zoneIndexes(nodes: NodeSpec[], pools: Pool[]): Int16Array {
   return Int16Array.from(nodes, ({ name, labels }, node) => {
     const zone = labels[ZONE];
     // In a pool that covers several zones the event picks the nodes, so the members fail as one group.
-    const loose = pools.findIndex((pool) => pool.largestZone > 0 && pool.members.includes(node));
+    const loose = pools.findIndex((pool) => pool.largestZone > 1 && pool.members.includes(node));
     // A node without a zone fails alone.
     const key = loose >= 0 ? `pool ${loose}` : zone === undefined ? `node ${name}` : `zone ${zone}`;
     if (!zones.has(key)) zones.set(key, zones.size);

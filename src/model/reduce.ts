@@ -29,9 +29,11 @@ export function reduceCluster(world: World): ReducedCluster | null {
   if (world.contention || world.workloads.some(({ spec }) => spec.kind === 'DaemonSet')) return null;
   const { budget } = world.options;
   const { nodeClass } = world.symmetry;
-  // Nodes of several zones form one pool only when a single failure is all that can happen: the model treats
-  // the members of such a pool as one group that comes back together.
-  const oneGroup = !world.constrainedPlacement && world.options.failureBudget < 2;
+  // Nodes of several zones form one pool only when a single failure is all that can happen, because the model
+  // treats the members of such a pool as one group that comes back together, and only when all nodes of the
+  // cluster are equal, because the failure of a zone hits its nodes of every kind.
+  const oneGroup =
+    !world.constrainedPlacement && world.options.failureBudget < 2 && new Set(nodeClass).size === 1;
   const blocks = oneGroup ? [world.symmetry.blocks.flat()] : world.symmetry.blocks;
   const nodes: NodeSpec[] = [];
   const pools: Pool[] = [];

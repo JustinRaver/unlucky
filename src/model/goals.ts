@@ -15,7 +15,10 @@ export function readyEndpoints({ codec }: Stepper, state: State, service: ModelS
   return ready;
 }
 
-/** Nobody waits for the drain of a machine that never comes back: its Node object gets deleted. */
+/**
+ * The drain of a machine that never comes back waits for ever, too, whatever the manifests say. So it does not
+ * count: a report of it would be true for every workload.
+ */
 export function isDraining({ world, codec }: Stepper, state: State): boolean {
   for (let node = 0; node < world.nodes.length; node++) {
     const flags = state.head[codec.layout.node + node]!;

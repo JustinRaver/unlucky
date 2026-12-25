@@ -1,6 +1,6 @@
 title: All replicas can be on one node, and the node fails
 source: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/#motivation
-flags: --allow node-failure
+flags: --allow node-failure --any-placement
 expect:
   kind: outage
   object: Service/web

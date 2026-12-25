@@ -1,4 +1,4 @@
-import { HOSTNAME, ZONE } from '../manifest/cluster.ts';
+import { HOSTNAME, LEGACY_ZONE, ZONE } from '../manifest/cluster.ts';
 import type { NodeSpec } from '../manifest/types.ts';
 import type { SchedulingRules } from './scheduling.ts';
 
@@ -25,9 +25,10 @@ export function findSymmetry(
   const hostnames = nodes.map((node) => node.labels[HOSTNAME]);
   const uniqueHostnames = new Set(hostnames).size === nodes.length;
   const signatures = nodes.map((node, n) => {
-    const { [HOSTNAME]: hostname, [ZONE]: _zone, ...labels } = node.labels;
+    const { [HOSTNAME]: hostname, [ZONE]: zone, [LEGACY_ZONE]: legacyZone, ...labels } = node.labels;
     return JSON.stringify([
       uniqueHostnames ? null : hostname,
+      legacyZone === zone ? null : legacyZone,
       Object.entries(labels).sort(),
       node.taints,
       node.unschedulable,

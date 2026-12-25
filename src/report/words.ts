@@ -11,13 +11,19 @@ import type { TraceStep } from '../search/trace.ts';
 import type { StoryStep } from './types.ts';
 
 export function count(amount: number, noun: string): string {
-  return `${amount} ${noun}${amount === 1 ? '' : 's'}`;
+  return `${amount.toLocaleString('en-US')} ${noun}${amount === 1 ? '' : 's'}`;
 }
 
-export function listOf(items: string[]): string {
+export function listOf(items: string[], word: 'and' | 'or' = 'and'): string {
   if (items.length < 2) return items.join('');
-  return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
+  return `${items.slice(0, -1).join(', ')} ${word} ${items.at(-1)}`;
 }
+
+const AFTER_DRAIN = {
+  return: ' and the node takes pods again',
+  stay: '; the node stays cordoned',
+  leave: ' and somebody deletes the node',
+};
 
 /** Turns steps of the model into sentences. */
 export class Narrator {
@@ -82,7 +88,10 @@ export class Narrator {
 
   wantedReplicas(state: State, workload: ModelWorkload): number {
     if (workload.spec.kind === 'DaemonSet') {
-      return this.#stepper.world.rules[workload.firstKind]!.allowedNodes.reduce((sum, own) => sum + own, 0);
+      const { world, codec } = this.#stepper;
+      return world.rules[workload.firstKind]!.allowedNodes.filter(
+        (allowed, node) => allowed === 1 && !(state.head[codec.layout.node + node]! & NodeFlag.Gone),
+      ).length;
     }
     return state.head[this.#stepper.offset(workload) + Word.Replicas]!;
   }
@@ -100,7 +109,7 @@ export class Narrator {
       case Step.Revert:
         return `you go back to version ${detail + 1} of ${workload()}`;
       case Step.Drain:
-        return `${this.nodeName(subject)} is drained (kubectl drain)`;
+        return `you drain ${this.nodeName(subject)} (kubectl drain)`;
       case Step.NodeFailure:
         return `${this.nodeName(subject)} fails`;
       case Step.ZoneFailure:
@@ -138,7 +147,7 @@ export class Narrator {
       case Step.Evict:
         return `the drain evicts ${pod()}: ${this.#evictionReason(before, subject)}`;
       case Step.DrainDone:
-        return `${this.nodeName(subject)} is empty; the drain is complete${world.options.drainedNodesReturn ? ' and the node takes pods again' : ''}`;
+        return `${this.nodeName(subject)} is empty; the drain is complete${AFTER_DRAIN[world.options.drainedNodes]}`;
       case Step.NodeDetected:
         return `after about 50 seconds Kubernetes marks ${listOf(this.#changedNodes(before, after, NodeFlag.Detected))} as NotReady`;
       case Step.TaintEviction:

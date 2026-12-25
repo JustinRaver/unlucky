@@ -12,6 +12,7 @@ export const Refusal = {
   Spread: 5,
   Affinity: 6,
   AntiAffinity: 7,
+  Gone: 8,
 } as const;
 export type Refusal = (typeof Refusal)[keyof typeof Refusal];
 
@@ -53,6 +54,7 @@ export class Scheduler {
   refusal(state: State, node: number): Refusal {
     const rules = this.#rules;
     const flags = state.head[this.#codec.layout.node + node]!;
+    if (flags & NodeFlag.Gone) return Refusal.Gone;
     if (rules.allowedNodes[node] === 0) return Refusal.NodeRule;
     if (flags & NodeFlag.Cordoned && !rules.toleratesUnschedulable) return Refusal.Cordoned;
     // The node controller marks a silent node as unreachable.
@@ -148,9 +150,9 @@ export class Scheduler {
     const onNode = new Int32Array(nodes);
     const eligible = new Uint8Array(domainCount);
     const takesPart = (node: number) => {
-      if (counted[node] === 0) return false;
-      if (!constraint.honorTaints) return true;
       const flags = state.head[this.#codec.layout.node + node]!;
+      if (counted[node] === 0 || flags & NodeFlag.Gone) return false;
+      if (!constraint.honorTaints) return true;
       const { toleratesUnschedulable, toleratesUnreachable } = this.#rules;
       return !(
         (flags & NodeFlag.Cordoned && !toleratesUnschedulable) ||

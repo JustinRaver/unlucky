@@ -1,11 +1,14 @@
 import { parse } from 'yaml';
-import { asArray, asCount, asRecord, asString, asStringMap, type Json } from './access.ts';
+import { asArray, asCount, asRecord, asString, asStringMap, type Json, type JsonRecord } from './access.ts';
 import { InputError } from './errors.ts';
 import { parseResource } from './quantity.ts';
 import type { NodeSpec, Resources, Taint } from './types.ts';
 
 export const HOSTNAME = 'kubernetes.io/hostname';
 export const ZONE = 'topology.kubernetes.io/zone';
+
+/** The name that the zone label had before 1.17; many manifests still use it. */
+export const LEGACY_ZONE = 'failure-domain.beta.kubernetes.io/zone';
 
 const DEFAULT_PODS_PER_NODE = 110;
 
@@ -14,7 +17,7 @@ export function defaultNodes(count = 3, zones = 3, allocatable: Resources | null
   if (count < 1 || zones < 1) throw new InputError('a cluster needs at least one node and one zone');
   return Array.from({ length: count }, (_, index) =>
     makeNode(`node-${letters(index)}`, `zone-${letters(index % zones)}`, {}, [], allocatable),
-  );
+  ).map((node) => ({ ...node, invented: true }));
 }
 
 function letters(index: number): string {
@@ -34,14 +37,32 @@ function makeNode(
     labels: {
       [HOSTNAME]: name,
       'kubernetes.io/os': 'linux',
-      ...(zone === null ? {} : { [ZONE]: zone }),
+      'kubernetes.io/arch': 'amd64',
+      'beta.kubernetes.io/os': 'linux',
+      'beta.kubernetes.io/arch': 'amd64',
+      'topology.kubernetes.io/region': 'region-a',
+      ...(zone === null ? {} : { [ZONE]: zone, [LEGACY_ZONE]: zone }),
       ...labels,
     },
     taints,
     allocatable: allocatable && { pods: DEFAULT_PODS_PER_NODE, ...allocatable },
     unschedulable: false,
+    invented: false,
   };
 }
+
+const GROUP_FIELDS = new Set([
+  'name',
+  'count',
+  'zone',
+  'zones',
+  'cpu',
+  'memory',
+  'pods',
+  'ephemeral-storage',
+  'labels',
+  'taints',
+]);
 
 /** The format is documented in the README: a list `nodes` of groups with `count`, `zone`, `cpu`, `memory`… */
 export function parseClusterFile(text: string, source: string): NodeSpec[] {
@@ -51,13 +72,11 @@ export function parseClusterFile(text: string, source: string): NodeSpec[] {
   asArray(file.nodes, `${source}: nodes`).forEach((entry, index) => {
     const at = `${source}: nodes[${index}]`;
     const group = asRecord(entry, at);
-    const unknown = Object.keys(group).filter(
-      (key) => !['name', 'count', 'zone', 'zones', 'cpu', 'memory', 'pods', 'labels', 'taints'].includes(key),
-    );
+    const unknown = Object.keys(group).filter((key) => !GROUP_FIELDS.has(key));
     if (unknown.length > 0) throw new InputError(`${at}: unknown field "${unknown[0]}"`);
     const count = asCount(group.count, 1, `${at}.count`);
     const zones = group.zone ? [String(group.zone)] : asArray(group.zones, `${at}.zones`).map(String);
-    const allocatable = readRoom(group.cpu, group.memory, group.pods, at);
+    const allocatable = readRoom(group, at);
     for (let i = 0; i < count; i++) {
       const own = group.name ? String(group.name) + (count > 1 ? `-${i + 1}` : '') : null;
       const name = own ?? `node-${letters(nodes.length)}`;
@@ -85,18 +104,19 @@ export function checkUnique(nodes: NodeSpec[], source: string): void {
   }
 }
 
-/** Room that the user leaves out has no limit. */
+/** Room that the user leaves out has no limit, except that a node takes 110 pods. */
 export function readRoom(
-  cpu: Json | undefined,
-  memory: Json | undefined,
-  pods: Json | undefined,
+  { cpu, memory, pods, 'ephemeral-storage': storage }: JsonRecord,
   at: string,
 ): Resources | null {
-  if (cpu === undefined && memory === undefined && pods === undefined) return null;
+  if ([cpu, memory, pods, storage].every((amount) => amount === undefined)) return null;
   return {
     cpu: cpu === undefined ? Infinity : parseResource('cpu', cpu, `${at} cpu`),
     memory: memory === undefined ? Infinity : parseResource('memory', memory, `${at} memory`),
     pods: asCount(pods, DEFAULT_PODS_PER_NODE, `${at} pods`),
+    ...(storage === undefined
+      ? {}
+      : { 'ephemeral-storage': parseResource('ephemeral-storage', storage, `${at} ephemeral-storage`) }),
   };
 }
 
@@ -136,5 +156,6 @@ export function parseNode(object: Json): NodeSpec {
       .filter((taint) => !LIFECYCLE_TAINT.test(taint.key)),
     allocatable: Object.keys(allocatable).length > 0 ? allocatable : null,
     unschedulable: spec.unschedulable === true,
+    invented: false,
   };
 }

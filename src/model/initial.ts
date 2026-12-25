@@ -8,31 +8,42 @@ export interface InitialStates {
   states: State[];
   /** A state from which the scheduler cannot place the rest of the pods, when there is no other. */
   stuck: State | null;
+  /** False when `mayContinue` ended the enumeration. */
+  complete: boolean;
 }
 
 /**
  * Starts from an empty cluster and lets the scheduler place all pods in every order, because the day may
  * begin with any placement that the scheduler could have made. An autoscaled workload may have any size.
  */
-export function initialStates(stepper: Stepper): InitialStates {
+export function initialStates(
+  stepper: Stepper,
+  mayContinue: (states: number) => boolean = () => true,
+): InitialStates {
   const ready = new Map<string, State>();
   let stuck: State | null = null;
+  let visited = 0;
+  const goOn = () => mayContinue(++visited);
   for (const replicas of combinations(stepper.world.workloads.map((workload) => workload.replicaChoices))) {
-    const outcome = place(stepper, emptyCluster(stepper, replicas));
+    const outcome = place(stepper, emptyCluster(stepper, replicas), goOn);
+    if (!outcome.complete) return { states: [...ready.values()], stuck: null, complete: false };
     for (const state of outcome.placed) {
       finishStart(stepper, state);
       ready.set(keyOf(state), state);
     }
     if (outcome.placed.length === 0) stuck ??= outcome.stuck;
   }
-  return { states: [...ready.values()], stuck: ready.size === 0 ? stuck : null };
+  return { states: [...ready.values()], stuck: ready.size === 0 ? stuck : null, complete: true };
 }
 
-function combinations(choices: number[][]): number[][] {
-  return choices.reduce<number[][]>(
-    (partial, options) => partial.flatMap((head) => options.map((option) => [...head, option])),
-    [[]],
-  );
+/** One after the other, because a few autoscalers with wide limits already have millions. */
+function* combinations(choices: number[][]): Generator<number[]> {
+  const [first, ...rest] = choices;
+  if (!first) {
+    yield [];
+    return;
+  }
+  for (const option of first) for (const tail of combinations(rest)) yield [option, ...tail];
 }
 
 function emptyCluster(stepper: Stepper, replicas: number[]): State {
@@ -58,14 +69,23 @@ function emptyCluster(stepper: Stepper, replicas: number[]): State {
   return state;
 }
 
-function place(stepper: Stepper, start: State): { placed: State[]; stuck: State | null } {
+function place(
+  stepper: Stepper,
+  start: State,
+  mayContinue: () => boolean,
+): { placed: State[]; stuck: State | null; complete: boolean } {
   const { codec, current } = stepper;
   const { filter } = stepper;
   const seen = new Set<string>();
   const queue = [start];
   const placed: State[] = [];
   let stuck: State | null = null;
+  let complete = true;
   for (let state = queue.pop(); state; state = queue.pop()) {
+    if (!mayContinue()) {
+      complete = false;
+      break;
+    }
     current.copyFrom(state);
     current.sortPods();
     let moves = 0;
@@ -86,7 +106,7 @@ function place(stepper: Stepper, start: State): { placed: State[]; stuck: State 
     else stuck ??= state;
   }
   stepper.filter = filter;
-  return { placed, stuck };
+  return { placed, stuck, complete };
 }
 
 function isComplete({ codec, world }: Stepper, state: State): boolean {
@@ -105,7 +125,7 @@ function finishStart(stepper: Stepper, state: State): void {
   const { codec } = stepper;
   for (let i = 0; i < state.count; i++) {
     const pod = state.pods[i]!;
-    state.pods[i] = codec.pack(codec.kind(pod), codec.node(pod), Phase.Available);
+    state.pods[i] = codec.withPhase(pod, Phase.Available);
   }
   stepper.settle(state);
   codec.canonicalize(state);

@@ -1,16 +1,28 @@
-import { isMap, isSeq, LineCounter, parseAllDocuments, type Node as YamlNode } from 'yaml';
+import {
+  isMap,
+  isSeq,
+  LineCounter,
+  parseAllDocuments,
+  visit,
+  type Document,
+  type Node as YamlNode,
+} from 'yaml';
+import { rejectOldVersion } from './versions.ts';
 import { asArray, asChoice, asCount, asRecord, asStringMap, type Json, type JsonRecord } from './access.ts';
 import { InputError } from './errors.ts';
 import { findUnknownFields, KINDS_NOT_MODELLED, KNOWN_FIELDS } from './fields.ts';
 import { parseNode } from './cluster.ts';
+import { applyLimitRanges, parseLimitRange, type LimitRule } from './limits.ts';
 import { parsePodTemplate } from './pod.ts';
-import { parseIntOrPercent, parseResource } from './quantity.ts';
+import { formatIntOrPercent, parseIntOrPercent, parseResource } from './quantity.ts';
 import { matches, parseLabelSelector } from './selector.ts';
 import type { Manifests, Workload, WorkloadKind } from './types.ts';
 
 export interface SourceFile {
   name: string;
   text: string;
+  /** Nobody named this file, so one without a Kubernetes object is skipped and not refused. */
+  found?: boolean;
 }
 
 export interface SourceObject {
@@ -33,19 +45,28 @@ export function parseManifests(files: SourceFile[]): Manifests {
     nodes: [],
     notes: [],
     skippedKinds: new Map(),
+    skippedFiles: [],
   };
+  const limits: LimitRule[] = [];
   for (const file of files) {
-    for (const object of readObjects(file)) addObject(manifests, object);
+    if (file.found && !HAS_KIND.test(file.text)) manifests.skippedFiles.push(file.name);
+    else for (const object of readObjects(file)) addObject(manifests, limits, object);
   }
+  applyLimitRanges(manifests, limits);
   rejectDuplicates(manifests);
   return manifests;
 }
 
+/** In YAML at the start of a line, in JSON anywhere. */
+const HAS_KIND = /^kind\s*:|"kind"\s*:/m;
+
 export function readObjects(file: SourceFile): SourceObject[] {
+  if (file.found && !HAS_KIND.test(file.text)) return [];
   const lines = new LineCounter();
   const objects: SourceObject[] = [];
-  for (const document of parseAllDocuments(file.text, { lineCounter: lines, prettyErrors: true })) {
+  for (const document of parseAllDocuments(file.text, { lineCounter: lines, merge: true })) {
     const problem = document.errors?.[0];
+    if (file.text.includes('{{') && (problem || hasTemplate(document))) throw helmTemplate(file.name);
     if (problem) throw new InputError(`${file.name}: ${problem.message}`);
     const lineOf = (node: YamlNode | null) => lines.linePos(node?.range?.[0] ?? 0).line;
     const json = document.toJS() as Json;
@@ -69,20 +90,47 @@ export function readObjects(file: SourceFile): SourceObject[] {
   return objects;
 }
 
-function addObject(manifests: Manifests, { json, source, line }: SourceObject): void {
+/** Unquoted, `{{ .Values.x }}` is a map whose key is a map; no Kubernetes object has such a key. */
+function hasTemplate(document: Document): boolean {
+  let found = false;
+  visit(document, {
+    Pair(_, { key }) {
+      if (!isMap(key) && !isSeq(key)) return undefined;
+      found = true;
+      return visit.BREAK;
+    },
+  });
+  return found;
+}
+
+function helmTemplate(name: string): InputError {
+  return new InputError(`${name} is a Helm template; render it first: helm template <chart> | unlucky -`);
+}
+
+function addObject(manifests: Manifests, limits: LimitRule[], { json, source, line }: SourceObject): void {
   const kind = String(json.kind ?? '');
   const metadata = asRecord(json.metadata, `${source}: metadata`);
   const name = String(metadata.name ?? metadata.generateName ?? '');
   const namespace = String(metadata.namespace ?? 'default');
   const label = `${kind}/${name}`;
+  if (name.includes('{{')) throw helmTemplate(source);
+  // Helm creates these around an installation and deletes them again.
+  if (asRecord(metadata.annotations, `${label} annotations`)['helm.sh/hook'] !== undefined) {
+    const hook = `${kind} (Helm hook)`;
+    manifests.skippedKinds.set(hook, (manifests.skippedKinds.get(hook) ?? 0) + 1);
+    return;
+  }
   if (!KNOWN_FIELDS[kind]) {
     manifests.skippedKinds.set(kind, (manifests.skippedKinds.get(kind) ?? 0) + 1);
     const reason = KINDS_NOT_MODELLED[kind];
-    if (reason) manifests.notes.push({ object: label, path: '', reason, source });
+    if (reason) manifests.notes.push({ object: label, namespace, path: '', reason, source });
     return;
   }
   if (!name) throw new InputError(`${source}:${line}: ${kind} without metadata.name`);
-  for (const note of findUnknownFields(kind, json)) manifests.notes.push({ object: label, source, ...note });
+  rejectOldVersion(kind, String(json.apiVersion ?? ''), `${source}:${line}: ${label}`);
+  for (const note of findUnknownFields(kind, json)) {
+    manifests.notes.push({ object: label, namespace, source, ...note });
+  }
 
   const spec = asRecord(json.spec, `${label} spec`);
   const base = { namespace, name, source, line };
@@ -91,10 +139,15 @@ function addObject(manifests: Manifests, { json, source, line }: SourceObject): 
     case 'Service': {
       const selector = asStringMap(spec.selector, `${at}.selector`);
       // Without a selector somebody else manages the endpoints.
-      if (Object.keys(selector).length > 0) manifests.services.push({ ...base, selector });
+      if (Object.keys(selector).length > 0) manifests.services.push({ ...base, selector, standsFor: null });
       return;
     }
     case 'PodDisruptionBudget':
+      if ((spec.minAvailable ?? null) !== null && (spec.maxUnavailable ?? null) !== null) {
+        throw new InputError(
+          `${source}:${line}: ${label} has both minAvailable and maxUnavailable, which the API server rejects`,
+        );
+      }
       manifests.budgets.push({
         ...base,
         selector: parseLabelSelector(spec.selector, `${at}.selector`),
@@ -122,9 +175,14 @@ function addObject(manifests: Manifests, { json, source, line }: SourceObject): 
         targetName: String(target.name ?? ''),
         minReplicas,
         maxReplicas,
+        mayScaleDown: !isDisabled(spec, 'scaleDown', at),
+        mayScaleUp: !isDisabled(spec, 'scaleUp', at),
       });
       return;
     }
+    case 'LimitRange':
+      limits.push(...parseLimitRange(spec, namespace, name, at));
+      return;
     case 'ResourceQuota':
       manifests.quotas.push({
         ...base,
@@ -159,10 +217,16 @@ function addObject(manifests: Manifests, { json, source, line }: SourceObject): 
   }
 }
 
+/** The other settings of `behavior` only make the autoscaler slower: horizontal.go calculateScaleUpLimitWithScalingRules */
+function isDisabled(spec: JsonRecord, direction: 'scaleUp' | 'scaleDown', at: string): boolean {
+  const behavior = asRecord(spec.behavior, `${at}.behavior`);
+  return asRecord(behavior[direction], `${at}.behavior.${direction}`).selectPolicy === 'Disabled';
+}
+
 function parseQuota(
   hard: JsonRecord,
   manifests: Manifests,
-  { name, source }: { name: string; source: string },
+  { namespace, name, source }: { namespace: string; name: string; source: string },
 ): Record<string, number> {
   const known: Record<string, number> = {};
   for (const [key, amount] of Object.entries(hard)) {
@@ -173,6 +237,7 @@ function parseQuota(
     } else {
       manifests.notes.push({
         object: `ResourceQuota/${name}`,
+        namespace,
         path: `spec.hard.${key}`,
         reason: 'the model knows quotas only for pods and for requests of cpu and memory',
         source,
@@ -212,6 +277,20 @@ function parseWorkload(
   const rolling = asRecord(strategy.rollingUpdate, `${at}.rollingUpdate`);
   // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/apps/v1/defaults.go
   const [surge, unavailable] = kind === 'Deployment' ? ['25%', '25%'] : [0, 1];
+  const maxSurge = parseIntOrPercent(rolling.maxSurge ?? surge, `${at}.maxSurge`);
+  const maxUnavailable = parseIntOrPercent(rolling.maxUnavailable ?? unavailable, `${at}.maxUnavailable`);
+  // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/apps/validation/validation.go
+  const isRolling = strategy.type === undefined || strategy.type === 'RollingUpdate';
+  if (isRolling && (kind === 'Deployment' || kind === 'DaemonSet')) {
+    const both = maxSurge.value > 0 && maxUnavailable.value > 0;
+    if (maxSurge.value + maxUnavailable.value === 0 || (kind === 'DaemonSet' && both)) {
+      throw new InputError(
+        `${base.source}:${base.line}: ${at.replace(' spec', '')} has maxSurge ${formatIntOrPercent(maxSurge)} and ` +
+          `maxUnavailable ${formatIntOrPercent(maxUnavailable)}, which the API server rejects: ` +
+          (both ? 'only one of them may be above 0 for a DaemonSet' : 'one of them must be above 0'),
+      );
+    }
+  }
   return {
     ...base,
     kind,
@@ -231,8 +310,8 @@ function parseWorkload(
               `${at}.updateStrategy.type`,
             )
           : 'None',
-    maxSurge: parseIntOrPercent(rolling.maxSurge ?? surge, `${at}.maxSurge`),
-    maxUnavailable: parseIntOrPercent(rolling.maxUnavailable ?? unavailable, `${at}.maxUnavailable`),
+    maxSurge,
+    maxUnavailable,
     paused: spec.paused === true,
     parallel:
       asChoice(

@@ -89,7 +89,7 @@ class Running {
         events: new Set(EVENT_KINDS),
         budget: rollouts,
         failureBudget: 99,
-        drainedNodesReturn: false,
+        drainedNodes: 'stay' as const,
         races,
       };
       return new Reference(new Stepper(compileWorld(manifests, manifests.nodes, options)), MAX_MODEL_STATES);

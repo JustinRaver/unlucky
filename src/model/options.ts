@@ -24,10 +24,16 @@ export interface ModelOptions {
   parallelDrains: number;
   /** Let the eviction API see a status of a PodDisruptionBudget that is some milliseconds out of date. */
   races: boolean;
-  /** Whether a node that failed comes back in the end. */
+  /**
+   * Whether a node that failed comes back in the end. If not, its Node object stays and is unreachable, and its
+   * pods stay in deletion.
+   */
   nodesReturn: boolean;
-  /** Whether a node that was drained comes back in the end. */
-  drainedNodesReturn: boolean;
+  /**
+   * What happens to a node after its drain: it takes pods again, it stays cordoned, or somebody deletes it, so
+   * that it is no topology domain any more.
+   */
+  drainedNodes: 'return' | 'stay' | 'leave';
   /** Smallest number of ready pods, by service name or `namespace/name`. */
   minReady: ReadonlyMap<string, number>;
   defaultMinReady: number;
@@ -40,7 +46,7 @@ export const DEFAULT_OPTIONS: ModelOptions = {
   parallelDrains: 1,
   races: false,
   nodesReturn: true,
-  drainedNodesReturn: true,
+  drainedNodes: 'return',
   minReady: new Map(),
   defaultMinReady: 1,
 };

@@ -74,7 +74,12 @@ export class Reference {
       case 'drain':
         return change((next) => (next.head[flag + event.node]! |= NodeFlag.Cordoned | NodeFlag.Draining));
       case 'uncordon':
-        return change((next) => (next.head[flag + event.node]! &= ~(NodeFlag.Cordoned | NodeFlag.Draining)));
+        return change((next) => {
+          next.head[flag + event.node]! &= ~(NodeFlag.Cordoned | NodeFlag.Draining);
+          for (let i = 0; i < next.count; i++) {
+            if (codec.node(next.pods[i]!) === event.node) next.pods[i] = codec.asListed(next.pods[i]!);
+          }
+        });
       case 'node-failure':
         return change((next) => (next.head[flag + event.node]! |= NodeFlag.Down));
       case 'node-back':

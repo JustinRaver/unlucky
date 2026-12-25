@@ -20,7 +20,7 @@ export function eventSteps(stepper: Stepper): void {
 }
 
 function canRollOut({ spec }: ModelWorkload): boolean {
-  if (spec.paused || spec.strategy === 'OnDelete') return false;
+  if (spec.paused) return false;
   // DaemonSets that surge are not modelled; the report says so.
   if (spec.kind === 'DaemonSet') return spec.maxSurge.value === 0;
   return spec.kind === 'Deployment' || spec.kind === 'StatefulSet';
@@ -84,7 +84,7 @@ function eachTarget(stepper: Stepper, hit: (state: State, node: number, occupied
   for (let i = 0; i < current.count; i++) occupied.add(codec.node(current.pods[i]!));
   world.nodes.forEach((_, node) => {
     const pool = world.poolOfNode[node];
-    if (pool?.holder === node) return;
+    if (pool?.holder === node || stepper.flags(node) & NodeFlag.Gone) return;
     if (!pool || stepper.isDistinct(node)) {
       hit(stepper.begin(), node, occupied.has(node));
       return;
@@ -130,7 +130,9 @@ function drains(stepper: Stepper): void {
   if (draining >= world.options.parallelDrains) return;
   eachTarget(stepper, (state, node, occupied) => {
     // An empty node matters only where its absence can keep another pod waiting.
-    if (stepper.flags(node) !== 0 || (!occupied && !world.constrainedPlacement)) return;
+    const flags = stepper.flags(node);
+    if (flags !== 0 && (flags !== NodeFlag.Cordoned || !occupied)) return;
+    if (!occupied && !world.constrainedPlacement) return;
     state.head[codec.layout.node + node] = NodeFlag.Cordoned | NodeFlag.Draining;
     stepper.commit(Step.Drain, node);
   });
@@ -149,7 +151,10 @@ function nodeFailures(stepper: Stepper): void {
 function zoneFailures(stepper: Stepper): void {
   const { zoneOfNode, options, pools, poolOfNode } = stepper.world;
   for (const zone of new Set(zoneOfNode)) {
-    const nodes = [...zoneOfNode.keys()].filter((node) => zoneOfNode[node] === zone);
+    const nodes = [...zoneOfNode.keys()].filter(
+      (node) => zoneOfNode[node] === zone && !(stepper.flags(node) & NodeFlag.Gone),
+    );
+    if (nodes.length === 0) continue;
     if ((poolOfNode[nodes[0]!]?.largestZone ?? 0) > 0) continue;
     if (!nodes.some((node) => stepper.isUp(node))) continue;
     // The failure of a zone with one node is the failure of this node.
@@ -168,16 +173,19 @@ function failTogether(stepper: Stepper, state: State, nodes: number[]): void {
 
 /**
  * Nothing says yet which nodes of the pool share a zone, so a zone may hold any of the nodes that events hit
- * before, together with one more that stands for the rest of the zone.
+ * before, and one more that stands for the rest of the zone. The rest may be empty.
  */
 function looseZoneFailures(stepper: Stepper, pool: Pool): void {
   const fresh = pool.members.find((node) => !stepper.isDistinct(node));
-  if (fresh === undefined) return;
   const known = pool.members.filter((node) => stepper.isDistinct(node) && stepper.isUp(node));
-  const alone = stepper.world.options.events.has('node-failure') ? 1 : 0;
-  for (let choice = alone; choice < 1 << known.length; choice++) {
+  // The failure of a zone with one node is the failure of this node.
+  const least = stepper.world.options.events.has('node-failure') ? 2 : 1;
+  for (let choice = 0; choice < 1 << known.length; choice++) {
     const nodes = known.filter((_, index) => choice & (1 << index));
-    if (nodes.length + 1 > pool.largestZone) continue;
+    if (nodes.length >= least && nodes.length <= pool.largestZone) {
+      failTogether(stepper, stepper.begin(), nodes);
+    }
+    if (fresh === undefined || nodes.length + 1 < least || nodes.length + 1 > pool.largestZone) continue;
     eachFilling(stepper, pool.holder, fresh, (state) => failTogether(stepper, state, [fresh, ...nodes]));
   }
 }
@@ -189,7 +197,7 @@ function crashes(stepper: Stepper): void {
     if ((phase !== Phase.Ready && phase !== Phase.Available) || !stepper.isUp(codec.node(pod))) return;
     const next = stepper.begin();
     next.head[codec.layout.failures]!++;
-    next.pods[index] = codec.pack(codec.kind(pod), codec.node(pod), Phase.Unready);
+    next.pods[index] = codec.withPhase(pod, Phase.Unready);
     stepper.commit(Step.Crash, pod);
   });
 }
@@ -199,8 +207,9 @@ function scalings(stepper: Stepper, down: boolean, up: boolean): void {
     if (!workload.autoscaler) continue;
     const at = stepper.offset(workload) + Word.Replicas;
     const now = stepper.current.head[at]!;
+    const { mayScaleDown, mayScaleUp } = workload.autoscaler;
     for (const replicas of workload.replicaChoices) {
-      if (replicas < now ? !down : replicas > now ? !up : true) continue;
+      if (replicas < now ? !(down && mayScaleDown) : replicas > now ? !(up && mayScaleUp) : true) continue;
       stepper.begin().head[at] = replicas;
       if (workload.spec.kind === 'ReplicaSet') stepper.next.head[at - Word.Replicas + Word.Spec] = replicas;
       stepper.commit(replicas < now ? Step.ScaleDown : Step.ScaleUp, workload.index, replicas);

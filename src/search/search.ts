@@ -22,6 +22,8 @@ export interface Violation {
 
 export interface SearchLimits {
   maxStates: number;
+  /** Asked now and then; the search ends early when the answer is no. */
+  mayContinue?: () => boolean;
   /** Highest number of events; at most the budget of the model. */
   maxEvents: number;
   /** Also look for states from which nothing recovers. */
@@ -44,7 +46,7 @@ export interface SearchResult {
   violations: Violation[];
   states: number;
   transitions: number;
-  /** False when `maxStates` ended the search early. A search that stops because it has its answer is complete. */
+  /** False when `maxStates` or `mayContinue` ended the search early. A search that stops because it has its answer is complete. */
   complete: boolean;
   bytes: number;
   filter: StepFilter;
@@ -54,6 +56,8 @@ export interface SearchResult {
 
 const NO_PARENT = -1;
 const UNKNOWN_DEPTH = 0xffff;
+/** A look at the clock costs more than a state, so only every so many states get one. */
+const CLOCK_INTERVAL = 256;
 
 /**
  * Breadth first, in layers by the number of events: the first violation has the fewest events and, among
@@ -75,6 +79,7 @@ export class Search {
   #queue = new IntList();
   #nextLayer = new IntList();
   #transitions = 0;
+  #visited = 0;
   #layer = 0;
   readonly #violations: Violation[] = [];
   readonly #openServices: Set<number>;
@@ -133,11 +138,16 @@ export class Search {
       const outer = fromSeeds < seeds.length ? this.#depths[seeds.at(fromSeeds)]! : Infinity;
       const id = inner <= outer ? queue.at(fromQueue++) : seeds.at(fromSeeds++);
       if (this.#expanded[id]) continue;
-      if (this.#store.size >= this.#limits.maxStates) return false;
+      if (this.#store.size >= this.#limits.maxStates || this.#isOutOfTime()) return false;
       this.#expand(id, events);
       if (this.#mayStop()) return true;
     }
     return true;
+  }
+
+  #isOutOfTime(): boolean {
+    const { mayContinue } = this.#limits;
+    return mayContinue !== undefined && ++this.#visited % CLOCK_INTERVAL === 0 && !mayContinue();
   }
 
   #mayStop(): boolean {

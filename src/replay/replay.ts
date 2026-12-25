@@ -172,10 +172,9 @@ export class Replay {
         return;
       }
       case Step.Drain:
-        return this.#driver.cordon(nodeName(subject), true);
+        return this.#driver.drain(nodeName(subject));
       case Step.DrainDone:
-        if (world.options.drainedNodesReturn) await this.#driver.cordon(nodeName(subject), false);
-        return;
+        return this.#driver.completeDrain(nodeName(subject), world.options.drainedNodes);
       case Step.NodeFailure:
       case Step.ZoneFailure: {
         const { pods } = await this.#driver.untilQuiet();
@@ -354,12 +353,9 @@ export class Replay {
         reproduced: ready < service.minReady,
       };
     }
-    for (const [index, node] of world.nodes.entries()) {
-      if (last.head[codec.layout.node + index]! & NodeFlag.Draining) this.#driver.drains.add(node.name);
-    }
     await this.#release();
     if (property.kind === 'stuck-drain') {
-      const left = [...this.#driver.drains];
+      const left = [...this.#driver.drains.keys()];
       return {
         ending:
           left.length > 0

@@ -59,6 +59,7 @@ export class StateStore {
     const end = this.#offsets[id + 1]!;
     for (let i = 0; i < this.#headLength; i++) state.head[i] = this.#words[start + i]!;
     state.count = end - start - this.#headLength;
+    state.reserve(state.count);
     for (let i = 0; i < state.count; i++) state.pods[i] = this.#words[start + this.#headLength + i]!;
   }
 

@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { InputError } from '../manifest/errors.ts';
-import { DEFAULT_OPTIONS, EVENT_KINDS, type EventKind, type ModelOptions } from '../model/options.ts';
+import { DEFAULT_SEARCH, type SearchOptions } from '../check/options.ts';
+import { DEFAULT_OPTIONS, EVENT_KINDS, type EventKind } from '../model/options.ts';
 
 export const COMMANDS = ['check', 'fix', 'replay'] as const;
 export type Command = (typeof COMMANDS)[number];
@@ -16,17 +17,12 @@ export interface Arguments {
   /** `null` when unset, empty for the current context of kubectl. */
   context: string | null;
   namespace: string | null;
-  model: ModelOptions;
-  likelyOnly: boolean;
-  maxStates: number;
+  search: SearchOptions;
   format: 'text' | 'json' | 'github';
   verbose: boolean;
   help: boolean;
   version: boolean;
 }
-
-/** About 1.5 GB of memory. Ten replicas with a hard spread over ten nodes need twice as many states. */
-const MAX_STATES = 8_000_000;
 
 export const HELP = `unlucky finds the unluckiest day that your Kubernetes manifests can have.
 
@@ -48,11 +44,18 @@ What may happen
   --failures <n>            how many of them may be failures (default ${DEFAULT_OPTIONS.failureBudget})
   --drains <n>              nodes that are drained at the same time (default ${DEFAULT_OPTIONS.parallelDrains})
   --min <service=n>         fewest ready pods, for one service or for all (--min 2)
-  --likely                  the scheduler takes only nodes that its default scoring prefers
+  --any-placement           every node that the scheduler may take counts, also one that its default scores
+                            do not prefer; without this, ways that need one are marked with ~ and do not
+                            change the exit code
+  --likely                  do not look for these unlikely ways at all
   --races                   controllers can be milliseconds late, too
-  --nodes-stay-down         a node that failed never comes back
-  --drained-nodes-leave     a node that was drained never comes back
-  --max-states <n>          limit for each search (default ${MAX_STATES.toLocaleString('en-US')})
+  --nodes-stay-down         a node that failed never comes back; its Node object stays, unreachable (the
+                            drain of this node itself, which then never ends, is not reported)
+  --drained-nodes-leave     somebody deletes a node after its drain
+  --drained-nodes-stay-cordoned
+                            a node takes no pods any more after its drain
+  --max-seconds <n>         limit for the whole command, in seconds of CPU time (default ${DEFAULT_SEARCH.maxSeconds})
+  --max-states <n>          limit for all searches together (default ${DEFAULT_SEARCH.maxStates.toLocaleString('en-US')})
 
 Output
   --json   --format <text|json|github>   --verbose   --help   --version
@@ -60,6 +63,16 @@ Output
 Exit code: 0 nothing found, 1 found something, 2 wrong input, 3 stopped at the limit without an answer,
 4 the replay on a real control plane went another way than the model.
 `;
+
+const SIZES = ['nodes', 'zones', 'cpu', 'memory'] as const;
+/** Two descriptions of the same thing: one of them would be ignored in silence. */
+const EXCLUSIVE = [
+  ...SIZES.map((name) => ['cluster', name] as const),
+  ...SIZES.map((name) => ['from-context', name] as const),
+  ['cluster', 'from-context'] as const,
+  ['likely', 'any-placement'] as const,
+  ['drained-nodes-leave', 'drained-nodes-stay-cordoned'] as const,
+];
 
 export function readArguments(argv: string[]): Arguments {
   const { values, positionals } = parse(
@@ -70,6 +83,14 @@ export function readArguments(argv: string[]): Arguments {
   const format = values.json ? 'json' : (values.format ?? 'text');
   if (format !== 'text' && format !== 'json' && format !== 'github') {
     throw new InputError(`--format is text, json or github, not "${format}"`);
+  }
+  for (const [one, other] of EXCLUSIVE) {
+    if (values[one] !== undefined && values[other] !== undefined) {
+      throw new InputError(`--${one} and --${other} contradict each other; give only one of them`);
+    }
+  }
+  if (values.namespace !== undefined && values['from-context'] === undefined) {
+    throw new InputError('--namespace works only together with --from-context');
   }
   const { defaultMinReady, minReady } = readMinimums(values.min ?? []);
   return {
@@ -82,19 +103,26 @@ export function readArguments(argv: string[]): Arguments {
     cluster: values.cluster ?? null,
     context: values['from-context'] ?? null,
     namespace: values.namespace ?? null,
-    model: {
-      events: readEvents(values.allow),
-      budget: count(values.budget, '--budget', 0) ?? DEFAULT_OPTIONS.budget,
-      failureBudget: count(values.failures, '--failures', 0) ?? DEFAULT_OPTIONS.failureBudget,
-      parallelDrains: count(values.drains, '--drains', 1) ?? DEFAULT_OPTIONS.parallelDrains,
-      races: values.races ?? false,
-      nodesReturn: !values['nodes-stay-down'],
-      drainedNodesReturn: !values['drained-nodes-leave'],
-      minReady,
-      defaultMinReady,
+    search: {
+      model: {
+        events: readEvents(values.allow),
+        budget: count(values.budget, '--budget', 0) ?? DEFAULT_OPTIONS.budget,
+        failureBudget: count(values.failures, '--failures', 0) ?? DEFAULT_OPTIONS.failureBudget,
+        parallelDrains: count(values.drains, '--drains', 1) ?? DEFAULT_OPTIONS.parallelDrains,
+        races: values.races ?? false,
+        nodesReturn: !values['nodes-stay-down'],
+        drainedNodes: values['drained-nodes-leave']
+          ? 'leave'
+          : values['drained-nodes-stay-cordoned']
+            ? 'stay'
+            : 'return',
+        minReady,
+        defaultMinReady,
+      },
+      maxStates: count(values['max-states'], '--max-states', 1) ?? DEFAULT_SEARCH.maxStates,
+      maxSeconds: count(values['max-seconds'], '--max-seconds', 1) ?? DEFAULT_SEARCH.maxSeconds,
+      placement: values.likely ? 'likely' : values['any-placement'] ? 'any' : 'likely-first',
     },
-    likelyOnly: values.likely ?? false,
-    maxStates: count(values['max-states'], '--max-states', 1) ?? MAX_STATES,
     format,
     verbose: values.verbose ?? false,
     help: values.help ?? false,
@@ -123,9 +151,12 @@ function parse(args: string[]) {
         drains: text,
         min: { ...text, multiple: true },
         likely: flag,
+        'any-placement': flag,
+        'max-seconds': text,
         races: flag,
         'nodes-stay-down': flag,
         'drained-nodes-leave': flag,
+        'drained-nodes-stay-cordoned': flag,
         'max-states': text,
         json: flag,
         format: text,

@@ -38,7 +38,7 @@ function kubeletSteps(stepper: Stepper): void {
     const phase = codec.phase(pod);
     if (phase === Phase.Unscheduled || phase === Phase.Available || !stepper.isUp(codec.node(pod))) return;
     const become = (step: Step, to: number) => {
-      stepper.begin().pods[index] = codec.pack(codec.kind(pod), codec.node(pod), to);
+      stepper.begin().pods[index] = codec.withPhase(pod, to);
       stepper.commit(step, pod);
     };
     switch (phase) {
@@ -71,7 +71,7 @@ function drainSteps(stepper: Stepper): void {
     let empty = true;
     stepper.eachPodGroup((pod) => {
       const phase = codec.phase(pod);
-      if (codec.node(pod) !== node || phase === Phase.Unscheduled) return;
+      if (codec.node(pod) !== node || phase === Phase.Unscheduled || codec.isLate(pod)) return;
       if (stepper.workloadOf(pod).spec.kind === 'DaemonSet') return;
       empty = false;
       if (phase === Phase.Terminating) return;
@@ -89,12 +89,25 @@ function drainSteps(stepper: Stepper): void {
       stepper.terminate(next, pod);
       stepper.commit(Step.Evict, pod, verdict);
     });
-    if (empty && !(flags & NodeFlag.Down)) {
-      const left = world.options.drainedNodesReturn ? 0 : NodeFlag.Cordoned;
-      stepper.begin().head[codec.layout.node + node] = left;
-      stepper.commit(Step.DrainDone, node);
-    }
+    if (empty && !(flags & NodeFlag.Down)) completeDrain(stepper, node);
   }
+}
+
+const AFTER_DRAIN = { return: 0, stay: NodeFlag.Cordoned, leave: NodeFlag.Gone } as const;
+
+function completeDrain(stepper: Stepper, node: number): void {
+  const { world, codec } = stepper;
+  const next = stepper.begin();
+  const flags = AFTER_DRAIN[world.options.drainedNodes];
+  next.head[codec.layout.node + node] = flags;
+  for (let i = next.count - 1; i >= 0; i--) {
+    const pod = next.pods[i]!;
+    if (codec.node(pod) !== node) continue;
+    // The garbage collector deletes the pods of a node that is gone.
+    if (flags === NodeFlag.Gone) next.removeAt(i);
+    else next.pods[i] = codec.asListed(pod);
+  }
+  stepper.commit(Step.DrainDone, node);
 }
 
 function failureSteps(stepper: Stepper): void {
@@ -143,7 +156,7 @@ function markUnready({ codec }: Stepper, state: State, nodes: number[]): void {
     const pod = state.pods[i]!;
     const phase = codec.phase(pod);
     if ((phase === Phase.Ready || phase === Phase.Available) && nodes.includes(codec.node(pod))) {
-      state.pods[i] = codec.pack(codec.kind(pod), codec.node(pod), Phase.Unready);
+      state.pods[i] = codec.withPhase(pod, Phase.Unready);
     }
   }
 }

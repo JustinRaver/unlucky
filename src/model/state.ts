@@ -1,3 +1,4 @@
+import { InputError } from '../manifest/errors.ts';
 import type { ModelWorkload, World } from './world.ts';
 
 export const Phase = {
@@ -16,7 +17,9 @@ export const Phase = {
   Available: 4,
   Terminating: 5,
 } as const;
-const PHASES = 6;
+const PHASE_COUNT = 6;
+/** Each phase exists twice: the second time for a pod that came to its node after the drain of it began. */
+const PHASES = 2 * PHASE_COUNT;
 
 export const NodeFlag = {
   Cordoned: 1,
@@ -26,6 +29,8 @@ export const NodeFlag = {
   Down: 4,
   /** The node controller knows it: tainted, its pods are marked as not ready. */
   Detected: 8,
+  /** Drained and deleted: no pod, no topology domain and no event any more. */
+  Gone: 16,
 } as const;
 
 /** Words at the start of a state. The pods follow them, one word each, in sorted order. */
@@ -61,11 +66,12 @@ export function makeLayout(world: World): Layout {
 }
 
 const MAX_PODS = 4096;
+const FIRST_PODS = 32;
 
 /** A state that steps can change. Pods are numbers that hold kind, node and phase. */
 export class State {
   readonly head: Uint16Array;
-  readonly pods = new Int32Array(MAX_PODS);
+  pods = new Int32Array(FIRST_PODS);
   count = 0;
 
   constructor(headLength: number) {
@@ -74,13 +80,23 @@ export class State {
 
   copyFrom(other: State): void {
     this.head.set(other.head);
+    this.reserve(other.count);
     for (let i = 0; i < other.count; i++) this.pods[i] = other.pods[i]!;
     this.count = other.count;
   }
 
   add(pod: number): void {
-    if (this.count === MAX_PODS) throw new Error('a state of the model has more than 4096 pods');
+    this.reserve(this.count + 1);
     this.pods[this.count++] = pod;
+  }
+
+  reserve(count: number): void {
+    if (count <= this.pods.length) return;
+    if (count > MAX_PODS)
+      throw new InputError(`the model cannot hold more than ${MAX_PODS} pods at one time`);
+    const larger = new Int32Array(Math.max(count, 2 * this.pods.length));
+    larger.set(this.pods);
+    this.pods = larger;
   }
 
   removeAt(index: number): void {
@@ -153,7 +169,28 @@ export class Codec {
   }
 
   phase(pod: number): number {
-    return pod % PHASES;
+    return pod % PHASE_COUNT;
+  }
+
+  /**
+   * `kubectl drain` lists the pods of a node once, so it neither evicts nor waits for one that comes later:
+   * https://github.com/kubernetes/kubernetes/blob/v1.36.1/staging/src/k8s.io/kubectl/pkg/drain/drain.go GetPodsForDeletion
+   */
+  isLate(pod: number): boolean {
+    return pod % PHASES >= PHASE_COUNT;
+  }
+
+  asLate(pod: number): number {
+    return this.isLate(pod) ? pod : pod + PHASE_COUNT;
+  }
+
+  asListed(pod: number): number {
+    return this.isLate(pod) ? pod - PHASE_COUNT : pod;
+  }
+
+  /** The same pod on the same node in another phase. */
+  withPhase(pod: number, phase: number): number {
+    return pod - this.phase(pod) + phase;
   }
 
   offset(workload: ModelWorkload): number {
@@ -271,7 +308,7 @@ export class Codec {
     // the next node begin, so afterwards they are between start[node] and start[node + 1].
     for (let i = 0; i < state.count; i++) {
       const pod = state.pods[i]!;
-      this.#byNode[start[this.node(pod) + 1]!++] = this.kind(pod) * PHASES + this.phase(pod);
+      this.#byNode[start[this.node(pod) + 1]!++] = this.kind(pod) * PHASES + (pod % PHASES);
     }
   }
 

@@ -15,7 +15,12 @@ export interface Input {
 
 const MANIFEST = /\.(ya?ml|json)$/i;
 /** Folders and files that are never manifests, although they end in .yaml. */
-const NO_MANIFEST = /^(node_modules|\..+|kustomization\.ya?ml|Chart\.yaml|values.*\.ya?ml)$/;
+const NO_MANIFEST = /^(node_modules|\..+)$/;
+/** The files of such a folder are only parts; the objects come out of a tool. */
+const NEEDS_TOOL: [RegExp, (folder: string) => string][] = [
+  [/^(kustomization\.ya?ml|Kustomization)$/, (folder) => `kubectl kustomize ${folder}`],
+  [/^Chart\.yaml$/, (folder) => `helm template ${folder}`],
+];
 
 export function readInput(args: Arguments): Input {
   if (args.paths.length === 0 && args.context === null) {
@@ -37,7 +42,8 @@ function chooseNodes(args: Arguments, manifests: Manifests): NodeSpec[] {
   const isSized = args.nodes !== null || args.zones !== null || args.cpu !== null || args.memory !== null;
   if (manifests.nodes.length > 0 && !isSized) return manifests.nodes;
   const count = args.nodes ?? 3;
-  const room = readRoom(args.cpu ?? undefined, args.memory ?? undefined, undefined, '--cpu, --memory:');
+  const sizes = Object.entries({ cpu: args.cpu, memory: args.memory }).filter(([, size]) => size !== null);
+  const room = readRoom(Object.fromEntries(sizes), '--cpu, --memory:');
   return defaultNodes(count, args.zones ?? Math.min(3, count), room);
 }
 
@@ -45,13 +51,23 @@ function readPath(path: string): SourceFile[] {
   if (path === '-') return [{ name: 'stdin', text: readFileSync(0, 'utf8') }];
   if (!existsSync(path)) throw new InputError(`there is no file or folder "${path}"`);
   if (!statSync(path).isDirectory()) return [{ name: path, text: readText(path) }];
-  return readdirSync(path, { withFileTypes: true })
+  const entries = readdirSync(path, { withFileTypes: true });
+  for (const [name, command] of NEEDS_TOOL) {
+    const file = entries.find((entry) => name.test(entry.name));
+    if (file) {
+      throw new InputError(
+        `the folder ${path} has a ${file.name}, so its files are only parts of the objects; use: ` +
+          `${command(path)} | unlucky -`,
+      );
+    }
+  }
+  return entries
     .filter((entry) => !NO_MANIFEST.test(entry.name))
     .sort((a, b) => a.name.localeCompare(b.name))
     .flatMap((entry) => {
       const inside = join(path, entry.name);
       if (entry.isDirectory()) return readPath(inside);
-      return MANIFEST.test(entry.name) ? [{ name: inside, text: readText(inside) }] : [];
+      return MANIFEST.test(entry.name) ? [{ name: inside, text: readText(inside), found: true }] : [];
     });
 }
 
@@ -71,6 +87,7 @@ const NAMESPACED = [
   'poddisruptionbudgets.policy',
   'horizontalpodautoscalers.autoscaling',
   'resourcequotas',
+  'limitranges',
 ].join(',');
 
 function readObjects(args: Arguments): SourceFile {

@@ -11,7 +11,14 @@ import {
 import { InputError } from './errors.ts';
 import { parseResource } from './quantity.ts';
 import { parseLabelSelector, parseNodeRequirements, type Requirement } from './selector.ts';
-import type { PodAffinityTerm, PodTemplate, Resources, SpreadConstraint, Toleration } from './types.ts';
+import type {
+  ContainerResources,
+  PodAffinityTerm,
+  PodTemplate,
+  Resources,
+  SpreadConstraint,
+  Toleration,
+} from './types.ts';
 
 /** https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/scheduler/util/pod_resources.go */
 const SCORING_DEFAULTS = { cpu: 100, memory: 200 * 1024 * 1024 };
@@ -20,11 +27,12 @@ export function parsePodTemplate(metadata: JsonRecord, spec: JsonRecord, where: 
   const affinity = asRecord(spec.affinity, `${where}.affinity`);
   const nodeAffinity = asRecord(affinity.nodeAffinity, `${where}.affinity.nodeAffinity`);
   const required = nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution;
-  const requests = podRequests(spec, where, {});
+  const overhead = parseAmounts(spec.overhead, `${where}.overhead`);
   return {
     labels: asStringMap(metadata.labels, `${where}.labels`),
-    requests,
-    scoringRequests: podRequests(spec, where, SCORING_DEFAULTS),
+    ...sizesOf(parseContainers(spec, where), overhead),
+    overhead,
+    rejection: null,
     nodeName: spec.nodeName ? asString(spec.nodeName, `${where}.nodeName`) : null,
     nodeSelector: asStringMap(spec.nodeSelector, `${where}.nodeSelector`),
     nodeAffinity: required ? nodeTerms(asRecord(required, where).nodeSelectorTerms, where) : null,
@@ -49,44 +57,69 @@ export function parsePodTemplate(metadata: JsonRecord, spec: JsonRecord, where: 
   };
 }
 
+function parseContainers(spec: JsonRecord, where: string): ContainerResources[] {
+  const read = (list: 'containers' | 'initContainers') =>
+    asArray(spec[list], `${where}.${list}`).map((entry): ContainerResources => {
+      const container = asRecord(entry, where);
+      const resources = asRecord(container.resources, `${where}.resources`);
+      const limits = parseAmounts(resources.limits, `${where}.resources.limits`);
+      const role = list === 'containers' ? 'main' : container.restartPolicy === 'Always' ? 'sidecar' : 'init';
+      return {
+        name: String(container.name ?? 'main'),
+        role,
+        // The API server copies a limit to the request when the request is missing.
+        requests: { ...limits, ...parseAmounts(resources.requests, `${where}.resources.requests`) },
+        limits,
+      };
+    });
+  return [...read('containers'), ...read('initContainers')];
+}
+
+export function parseAmounts(input: Json | undefined, where: string): Resources {
+  return Object.fromEntries(
+    Object.entries(asRecord(input, where)).map(([name, amount]) => [
+      name,
+      parseResource(name, amount, `${where}.${name}`),
+    ]),
+  );
+}
+
+type Sizes = Pick<PodTemplate, 'containers' | 'requests' | 'scoringRequests'>;
+
+/** What the scheduler counts for a pod with these containers. */
+export function sizesOf(containers: ContainerResources[], overhead: Resources): Sizes {
+  return {
+    containers,
+    requests: podTotal(containers, 'requests', overhead, {}),
+    scoringRequests: podTotal(containers, 'requests', overhead, SCORING_DEFAULTS),
+  };
+}
+
 /** https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/#resource-sharing-within-containers */
-function podRequests(spec: JsonRecord, where: string, defaults: Resources): Resources {
+export function podTotal(
+  containers: ContainerResources[],
+  field: 'requests' | 'limits',
+  overhead: Resources,
+  defaults: Resources,
+): Resources {
   const total: Record<string, number> = {};
   const add = (target: Record<string, number>, extra: Resources) => {
     for (const [name, amount] of Object.entries(extra)) target[name] = (target[name] ?? 0) + amount;
   };
-  for (const container of asArray(spec.containers, `${where}.containers`)) {
-    add(total, containerRequests(container, where, defaults));
-  }
   const sidecars: Record<string, number> = {};
   const initPeak: Record<string, number> = {};
-  for (const container of asArray(spec.initContainers, `${where}.initContainers`)) {
-    const own = containerRequests(container, where, defaults);
-    if (asRecord(container, where).restartPolicy === 'Always') {
-      add(total, own);
-      add(sidecars, own);
-    } else {
-      for (const [name, amount] of Object.entries(own)) {
-        initPeak[name] = Math.max(initPeak[name] ?? 0, amount + (sidecars[name] ?? 0));
-      }
+  for (const container of containers) {
+    const own = { ...defaults, ...container[field] };
+    if (container.role !== 'init') add(total, own);
+    if (container.role === 'sidecar') add(sidecars, own);
+    if (container.role !== 'init') continue;
+    for (const [name, amount] of Object.entries(own)) {
+      initPeak[name] = Math.max(initPeak[name] ?? 0, amount + (sidecars[name] ?? 0));
     }
   }
   for (const [name, amount] of Object.entries(initPeak)) total[name] = Math.max(total[name] ?? 0, amount);
-  for (const [name, amount] of Object.entries(asRecord(spec.overhead, `${where}.overhead`))) {
-    add(total, { [name]: parseResource(name, amount, `${where}.overhead.${name}`) });
-  }
+  add(total, overhead);
   return total;
-}
-
-function containerRequests(container: Json, where: string, defaults: Resources): Resources {
-  const resources = asRecord(asRecord(container, where).resources, `${where}.resources`);
-  // The API server copies a limit to the request when the request is missing.
-  const merged = { ...asRecord(resources.limits, where), ...asRecord(resources.requests, where) };
-  const parsed = Object.entries(merged).map(([name, amount]) => [
-    name,
-    parseResource(name, amount, `${where}.resources.requests.${name}`),
-  ]);
-  return { ...defaults, ...Object.fromEntries(parsed) };
 }
 
 function nodeTerms(input: Json | undefined, where: string): Requirement[][] {

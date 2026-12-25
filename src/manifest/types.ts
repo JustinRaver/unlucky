@@ -39,8 +39,20 @@ export interface SpreadConstraint {
   matchLabelKeys: string[];
 }
 
+export interface ContainerResources {
+  name: string;
+  /** A sidecar is an init container that keeps running. */
+  role: 'main' | 'sidecar' | 'init';
+  requests: Resources;
+  limits: Resources;
+}
+
 export interface PodTemplate {
   labels: Labels;
+  containers: ContainerResources[];
+  overhead: Resources;
+  /** Why the API server refuses such a pod because of a LimitRange. */
+  rejection: string | null;
   requests: Resources;
   /** What the scoring plugins assume for a pod without requests. */
   scoringRequests: Resources;
@@ -92,6 +104,8 @@ interface Named {
 
 export interface Service extends Named {
   selector: Labels;
+  /** The kind of a workload that no Service selects; the search checks it as if it had one with its name. */
+  standsFor: WorkloadKind | null;
 }
 
 export interface DisruptionBudget extends Named {
@@ -106,6 +120,9 @@ export interface Autoscaler extends Named {
   targetName: string;
   minReplicas: number;
   maxReplicas: number;
+  /** False when `behavior` has the select policy `Disabled` for this direction. */
+  mayScaleDown: boolean;
+  mayScaleUp: boolean;
 }
 
 export interface Quota extends Named {
@@ -127,10 +144,13 @@ export interface NodeSpec {
   /** `null`: enough room for everything. */
   allocatable: Resources | null;
   unschedulable: boolean;
+  /** True for a node that stands for a cluster that nobody described, so its labels prove nothing. */
+  invented: boolean;
 }
 
 export interface FieldNote {
   object: string;
+  namespace: string;
   path: string;
   reason: string;
   source: string;
@@ -149,4 +169,6 @@ export interface Manifests {
   notes: FieldNote[];
   /** Kinds without a part in the model, with the number of objects. */
   skippedKinds: Map<string, number>;
+  /** Files of a folder without any Kubernetes object. */
+  skippedFiles: string[];
 }

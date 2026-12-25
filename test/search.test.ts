@@ -42,7 +42,7 @@ function run(objects: Json[], nodes = 3, events?: EventKind[], budgetOfEvents = 
     budget: budgetOfEvents,
     ...(events ? { events: new Set(events) } : {}),
   };
-  const options = { model, maxStates: 1e6, likelyOnly: false };
+  const options = { model, maxStates: 1e6, placement: 'any' as const };
   return check(manifests(...objects), defaultNodes(nodes, 3), options, { now: () => 0 });
 }
 
@@ -84,7 +84,7 @@ test('a search that hits its limit says so', () => {
   const report = check(
     manifests(...objects),
     defaultNodes(3, 3),
-    { model, maxStates: 50, likelyOnly: false },
+    { model, maxStates: 50, placement: 'any' },
     { now: () => 0 },
   );
   assert.equal(report.verdict, 'unfinished');
@@ -94,7 +94,7 @@ test('a search that hits its limit says so', () => {
 test('a fix is checked by the same search', () => {
   const objects = [workload('web', { replicas: 2 }), service('web'), budget('web', { minAvailable: 2 })];
   const model = { ...DEFAULT_OPTIONS, events: new Set<EventKind>(['drain']) };
-  const options = { model, maxStates: 1e6, likelyOnly: false };
+  const options = { model, maxStates: 1e6, placement: 'any' as const };
   const [fix] = findFixes(manifests(...objects), defaultNodes(3, 3), options);
   assert.ok(fix?.changes && fix.changes.length === 1 && fix.states > 0);
   assert.match(fix.patch, /kind: PodDisruptionBudget/);

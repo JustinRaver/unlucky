@@ -27,14 +27,19 @@ async function main(): Promise<number> {
   }
   const input = readInput(args);
   const { manifests, nodes } = input;
-  const { model, maxStates, likelyOnly } = args;
-  const options = { model, maxStates, likelyOnly };
-  if (args.command === 'replay') return replayAll(input, options);
-  const report = check(manifests, nodes, options, { now: () => performance.now() });
-  if (args.command === 'fix' && report.verdict === 'broken')
-    report.fixes = findFixes(manifests, nodes, options);
+  if (args.command === 'replay') return replayAll(input, args.search);
+  const report = check(manifests, nodes, args.search, { now: cpuTime });
+  if (args.command === 'fix' && report.findings.length > 0) {
+    report.fixes = findFixes(manifests, nodes, args.search, cpuTime);
+  }
   process.stdout.write(render(report, args));
   return EXIT[report.verdict];
+}
+
+/** Milliseconds of work, so that a busy machine does not shorten the search. */
+function cpuTime(): number {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
 }
 
 function render(report: Report, args: Arguments): string {

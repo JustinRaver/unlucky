@@ -22,8 +22,7 @@ function run(folder: string, flags: string, file: string): Report {
   const argv = flags.split(' ').map((word) => (word.endsWith('.yaml') ? join(folder, word) : word));
   const args = readArguments([...argv, join(folder, file)]);
   const { manifests, nodes } = readInput(args);
-  const { model, maxStates, likelyOnly } = args;
-  return check(manifests, nodes, { model, maxStates, likelyOnly }, { now: () => 0 });
+  return check(manifests, nodes, args.search, { now: () => 0 });
 }
 
 const summaries = (report: Report) =>

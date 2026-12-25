@@ -1,4 +1,4 @@
-import type { SearchOptions } from '../check/ways.ts';
+import type { SearchOptions } from '../check/options.ts';
 import type { Way } from '../check/ways.ts';
 import { InputError } from '../manifest/errors.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../replay/cluster.ts';

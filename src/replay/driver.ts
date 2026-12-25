@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import type { ModelOptions } from '../model/options.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
@@ -21,8 +22,8 @@ export class Driver {
   readonly #cluster: KwokCluster;
   readonly #gated: boolean;
   readonly #limitMs: number;
-  /** Drains that still wait for pods, by node name. */
-  readonly drains = new Set<string>();
+  /** Drains that still wait for pods: by node name, the UIDs of the pods that were there when it began. */
+  readonly drains = new Map<string, ReadonlySet<string>>();
   readonly #silent = new Set<string>();
   #touches = 0;
 
@@ -151,8 +152,8 @@ export class Driver {
     for (;;) {
       const everything = await this.untilQuiet();
       let progress = false;
-      for (const node of [...this.drains]) {
-        const pods = podsToDrain(everything, node);
+      for (const [node, listed] of [...this.drains]) {
+        const pods = podsToDrain(everything, node).filter(({ metadata }) => listed.has(metadata.uid!));
         if (pods.length === 0) this.drains.delete(node);
         for (const pod of pods) {
           if (pod.metadata.deletionTimestamp) continue;
@@ -170,7 +171,15 @@ export class Driver {
 
   async drain(node: string): Promise<void> {
     await this.cordon(node, true);
-    this.drains.add(node);
+    const pods = podsToDrain(await this.read(), node);
+    this.drains.set(node, new Set(pods.map(({ metadata }) => metadata.uid!)));
+  }
+
+  /** What the people do with a node after `kubectl drain` returned. */
+  async completeDrain(node: string, next: ModelOptions['drainedNodes']): Promise<void> {
+    this.drains.delete(node);
+    if (next === 'return') await this.cordon(node, false);
+    if (next === 'leave') await this.#cluster.api.request('DELETE', `/api/v1/nodes/${node}`);
   }
 
   async uncordon(node: string): Promise<void> {
@@ -257,7 +266,7 @@ function podsOn(node: string, pods: KubeObject[]): KubeObject[] {
   return pods.filter(({ spec }) => spec?.nodeName === node);
 }
 
-/** The pods that `kubectl drain --ignore-daemonsets --force` wants to get rid of. */
+/** The pods that `kubectl drain --ignore-daemonsets --delete-emptydir-data --force` wants to get rid of. */
 function podsToDrain({ pods }: Everything, node: string): KubeObject[] {
   return podsOn(node, pods).filter(
     ({ metadata }) =>

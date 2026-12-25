@@ -5,9 +5,15 @@ import { compileWorld } from './world.ts';
 /**
  * Splits the workloads into groups that cannot influence each other, so that each group gets a search of its
  * own. Workloads belong together when they share a service, a budget or a quota, when a scheduling rule of
- * one looks at the pods of the other, or when their pods can compete for room.
+ * one looks at the pods of the other, or when their pods can compete for room. `ignoreRoom` leaves out the last
+ * reason, for a search that is too large otherwise.
  */
-export function splitGroups(manifests: Manifests, nodes: NodeSpec[], options: ModelOptions): Manifests[] {
+export function splitGroups(
+  manifests: Manifests,
+  nodes: NodeSpec[],
+  options: ModelOptions,
+  ignoreRoom = false,
+): Manifests[] {
   const world = compileWorld(manifests, nodes, options);
   const parent = manifests.workloads.map((_, index) => index);
   const find = (index: number): number => (parent[index] === index ? index : find(parent[index]!));
@@ -18,7 +24,7 @@ export function splitGroups(manifests: Manifests, nodes: NodeSpec[], options: Mo
     ...new Set(world.kinds.filter((_, kind) => mask[kind] === 1).map((kind) => kind.workload)),
   ];
   for (const { kinds } of [...world.services, ...world.budgets, ...world.quotas]) joinAll(owners(kinds));
-  if (world.contention) joinAll(parent.map((_, index) => index));
+  if (world.starvation && !ignoreRoom) joinAll(parent.map((_, index) => index));
   world.rules.forEach((rule, kind) => {
     for (const { matches } of [...rule.repelledBy, ...rule.attractedTo, ...rule.hardSpread]) {
       joinAll([world.kinds[kind]!.workload, ...owners(matches)]);

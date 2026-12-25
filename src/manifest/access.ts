@@ -43,6 +43,11 @@ export function asChoice<T extends string>(
 
 export function asStringMap(input: Json | undefined, where: string): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(asRecord(input, where)).map(([key, value]) => [key, String(value)]),
+    Object.entries(asRecord(input, where)).map(([key, value]) => {
+      if (typeof value === 'object' && value !== null) {
+        throw new InputError(`${where}.${key}: expected a text value`);
+      }
+      return [key, String(value)];
+    }),
   );
 }

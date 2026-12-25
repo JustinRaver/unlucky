@@ -12,6 +12,8 @@ export interface Candidate {
   touches: string;
   apply: (manifests: Manifests) => Manifests;
   patch: ApiObject[];
+  /** Replaces a patch that would do harm on the way to a good end. */
+  steps?: string[];
 }
 
 type Change<T> = (object: T) => T;

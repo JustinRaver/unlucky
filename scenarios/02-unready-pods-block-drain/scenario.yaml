@@ -5,3 +5,4 @@ expect:
   kind: stuck-drain
   object: PodDisruptionBudget/web
   events: 2
+leaves: Deployment/web
