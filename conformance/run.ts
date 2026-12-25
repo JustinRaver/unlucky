@@ -1,0 +1,242 @@
+/**
+ * Runs random workloads and events on the model and on a real control plane, and compares every settled state.
+ *   node conformance/run.ts [--from 1] [--cases 400] [--clusters 4] [--batch 25] [--case <seed>]
+ */
+import { parseArgs } from 'node:util';
+import { parseManifests } from '../src/manifest/parse.ts';
+import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
+import { Stepper } from '../src/model/stepper.ts';
+import { compileWorld } from '../src/model/world.ts';
+import { KUBERNETES_VERSION, KwokCluster } from '../src/replay/cluster.ts';
+import { Driver, type Everything, observe } from '../src/replay/driver.ts';
+import { clusterNode, clusterObjects, versionMarks } from '../src/replay/objects.ts';
+import { snapshotOfCluster, snapshotOfModel, type Snapshot } from '../src/replay/snapshot.ts';
+import { generateCase, type Case, type ClusterEvent } from './generate.ts';
+import { Reference } from './reference.ts';
+
+const MAX_MODEL_STATES = 60_000;
+
+const { values } = parseArgs({
+  options: {
+    from: { type: 'string', default: '1' },
+    cases: { type: 'string', default: '400' },
+    clusters: { type: 'string', default: '4' },
+    batch: { type: 'string', default: '25' },
+    case: { type: 'string' },
+  },
+});
+
+type Outcome = 'same' | 'different' | 'too large';
+
+class Running {
+  readonly case: Case;
+  readonly reference: Reference;
+  /** The same with the assumptions of a normal search: controllers finish before anything else happens. */
+  readonly strict: Reference;
+  strictHolds = true;
+  outcome: Outcome | null = null;
+  compared = 0;
+  report = '';
+
+  constructor(own: Case) {
+    this.case = own;
+    const manifests = parseManifests([own.file]);
+    const rollouts = own.events.filter(({ kind }) => kind === 'rollout' || kind === 'bad-rollout').length;
+    const make = (races: boolean) => {
+      const options = {
+        ...DEFAULT_OPTIONS,
+        events: new Set(EVENT_KINDS),
+        budget: rollouts,
+        failureBudget: 99,
+        drainedNodesReturn: false,
+        races,
+      };
+      return new Reference(new Stepper(compileWorld(manifests, manifests.nodes, options)), MAX_MODEL_STATES);
+    };
+    this.reference = make(true);
+    this.strict = make(false);
+  }
+
+  get world() {
+    return this.reference.stepper.world;
+  }
+
+  compare(everything: Everything, step: string): void {
+    const seen = snapshotOfCluster(this.world, observe(everything, this.case.namespace));
+    if (this.strictHolds) {
+      this.strictHolds = this.strict.settle() !== null && this.strict.keep(seen) > 0;
+    }
+    const settled = this.reference.settle();
+    if (settled === null) {
+      this.outcome = 'too large';
+      return;
+    }
+    if (this.reference.keep(seen) > 0) {
+      this.compared++;
+      return;
+    }
+    this.outcome = 'different';
+    this.report = describe(
+      this,
+      step,
+      seen,
+      settled.map((state) => snapshotOfModel(this.reference.stepper, state)),
+    );
+  }
+}
+
+function describe(running: Running, step: string, seen: Snapshot, allowed: Snapshot[]): string {
+  const distinct = [...new Set(allowed.map((snapshot) => snapshot.join('\n      ')))];
+  return [
+    `case ${running.case.seed} differs after ${step}`,
+    `    Kubernetes:\n      ${seen.join('\n      ')}`,
+    ...distinct
+      .slice(0, 3)
+      .map((text, index) => `    model, ${index + 1} of ${distinct.length}:\n      ${text}`),
+  ].join('\n');
+}
+
+async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]> {
+  const { api } = cluster;
+  const driver = new Driver(cluster);
+  const all = batch.map((own) => new Running(own));
+  for (const { world } of all) for (const node of world.nodes) await api.create(clusterNode(node));
+  await Promise.all(
+    all.map(async (running) => {
+      const { namespace, file } = running.case;
+      for (const object of clusterObjects([file])) {
+        if (object.kind === 'Node') continue;
+        await api.create(object, object.metadata.namespace ?? '');
+        if (object.kind === 'Namespace') await untilServiceAccount(cluster, namespace);
+      }
+    }),
+  );
+  let everything = await driver.settle();
+  for (const running of all) running.compare(everything, 'the start');
+
+  const steps = Math.max(...batch.map(({ events }) => events.length));
+  for (let step = 0; step < steps; step++) {
+    const active = all.filter((running) => running.outcome === null && step < running.case.events.length);
+    if (active.length === 0) break;
+    const last = everything;
+    await Promise.all(
+      active.map((running) => applyEvent(cluster, driver, running, running.case.events[step]!, last)),
+    );
+    everything = await driver.settle();
+    for (const running of active) {
+      const events = running.case.events.slice(0, step + 1).map((event) => JSON.stringify(event));
+      running.compare(everything, events.join(', '));
+    }
+  }
+  for (const running of all) running.outcome ??= 'same';
+  return all;
+}
+
+async function untilServiceAccount(cluster: KwokCluster, namespace: string): Promise<void> {
+  const end = Date.now() + 30_000;
+  while ((await cluster.api.list('ServiceAccount', namespace)).length === 0) {
+    if (Date.now() > end) throw new Error(`namespace ${namespace} has no service account after 30 s`);
+  }
+}
+
+async function applyEvent(
+  cluster: KwokCluster,
+  driver: Driver,
+  running: Running,
+  event: ClusterEvent,
+  last: Everything,
+): Promise<void> {
+  const { reference, strict, world } = running;
+  const { api } = cluster;
+  const nodeOf = (node: number) => world.nodes[node]!.name;
+  switch (event.kind) {
+    case 'drain':
+      await driver.drain(nodeOf(event.node));
+      break;
+    case 'uncordon':
+      await driver.uncordon(nodeOf(event.node));
+      break;
+    case 'node-failure':
+      await driver.fail(nodeOf(event.node), last.pods);
+      break;
+    case 'node-back':
+      await driver.bringBack(nodeOf(event.node), last.pods);
+      break;
+    case 'crash': {
+      const pods = observe(last, running.case.namespace).pods.filter(
+        ({ metadata, status }) =>
+          metadata.labels?.app === `w${event.workload}` &&
+          status?.phase === 'Running' &&
+          !metadata.annotations?.['unlucky.dev/frozen'],
+      );
+      if (pods[0]) await driver.crash(pods[0]);
+      break;
+    }
+    case 'scale': {
+      const { spec } = world.workloads[event.workload]!;
+      await api.patch(spec.kind, spec.namespace, spec.name, { spec: { replicas: event.replicas } });
+      break;
+    }
+    default: {
+      const { spec, autoscaler } = world.workloads[event.workload]!;
+      const revision = reference.nextRevision(event);
+      if (revision === null) return;
+      const template = { metadata: { annotations: versionMarks(revision, event.kind === 'bad-rollout') } };
+      const replicas =
+        event.kind !== 'revert' && autoscaler && spec.replicasInManifest ? { replicas: spec.replicas } : {};
+      await api.patch(spec.kind, spec.namespace, spec.name, { spec: { template, ...replicas } });
+    }
+  }
+  reference.apply(event);
+  if (running.strictHolds) strict.apply(event);
+}
+
+async function main(): Promise<number> {
+  const begin = Date.now();
+  const seeds = values.case
+    ? [Number(values.case)]
+    : Array.from({ length: Number(values.cases) }, (_, index) => Number(values.from) + index);
+  const cases = seeds.map(generateCase);
+  if (values.case) console.log(JSON.stringify(cases[0], null, 1).replaceAll('\\"', '"'));
+  const size = Number(values.batch);
+  const batches = Array.from({ length: Math.ceil(cases.length / size) }, (_, index) =>
+    cases.slice(index * size, (index + 1) * size),
+  );
+  const results: Running[] = [];
+  const errors: string[] = [];
+  const workers = Array.from(
+    { length: Math.min(Number(values.clusters), batches.length) },
+    async (_, index) => {
+      // Every batch gets a fresh control plane, so that no case can see the nodes of an earlier one.
+      for (let batch = batches.shift(); batch; batch = batches.shift()) {
+        const cluster = await KwokCluster.start(`unlucky-conformance-${process.pid}-${index}`, false);
+        try {
+          results.push(...(await runBatch(cluster, batch)));
+        } catch (error) {
+          errors.push(`cases ${batch[0]!.seed} to ${batch.at(-1)!.seed}: ${(error as Error).stack}`);
+        } finally {
+          await cluster.stop();
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+  results.sort((a, b) => a.case.seed - b.case.seed);
+  const amount = (outcome: Outcome) => results.filter((running) => running.outcome === outcome).length;
+  for (const { report } of results) if (report) console.log(`${report}\n`);
+  for (const error of errors) console.log(`error in ${error}\n`);
+  const compared = results.reduce((sum, running) => sum + running.compared, 0);
+  const strict = results.filter((running) => running.outcome === 'same' && running.strictHolds).length;
+  const large = results
+    .filter((running) => running.outcome === 'too large')
+    .map((running) => running.case.seed);
+  console.log(
+    `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared, ` +
+      `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
+      `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
+      `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
+  );
+  return amount('different') + errors.length > 0 ? 1 : 0;
+}
+
+process.exitCode = await main();

@@ -111,7 +111,7 @@ export class Narrator {
       case Step.ScaleUp:
         return `the autoscaler scales ${workload()} from ${this.wantedReplicas(before, world.workloads[subject]!)} to ${detail}`;
       case Step.AutoscalerRestores:
-        return `the autoscaler brings ${workload()} back to its minimum of ${detail}`;
+        return `the autoscaler brings ${workload()} back to ${detail}, the nearest size that it allows`;
       case Step.SyncDeployment:
         return this.#resize(before, after, world.workloads[subject]!);
       case Step.DeletePods:

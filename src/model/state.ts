@@ -1,7 +1,10 @@
 import type { ModelWorkload, World } from './world.ts';
 
 export const Phase = {
-  /** Not on a node; the node field holds the node that the pod is nominated for, if any. */
+  /**
+   * Not on a node. The node field holds the node that the pod is nominated for, if any, or for a pod of a
+   * DaemonSet the node that it belongs to.
+   */
   Unscheduled: 0,
   /** On a node, API phase Pending. */
   Bound: 1,
@@ -174,7 +177,6 @@ export class Codec {
     for (const workload of workloads) {
       const at = this.offset(workload);
       const target = state.head[at + Word.Target]!;
-      if (target === 0) continue;
       let used = (1 << target) | (1 << state.head[at + Word.Current]!);
       const broken = state.head[at + Word.Broken]!;
       if (broken & (1 << target)) used |= 1 << goodRevisionBefore(broken, target);
@@ -189,7 +191,10 @@ export class Codec {
         }
       }
       const highest = 31 - Math.clz32(used);
-      if (used === (1 << (highest + 1)) - 1) continue;
+      if (used === (1 << (highest + 1)) - 1) {
+        state.head[at + Word.Broken]! &= used;
+        continue;
+      }
       this.#moveRevisions(state, workload, at, used);
     }
   }

@@ -1,0 +1,144 @@
+import { NodeFlag, Phase, type State, Word } from '../src/model/state.ts';
+import type { Stepper } from '../src/model/stepper.ts';
+import { isExternal, Step } from '../src/model/steps.ts';
+import { type Snapshot, snapshotOfModel } from '../src/replay/snapshot.ts';
+import type { ClusterEvent } from './generate.ts';
+
+/** Follows all the states that the model allows for a cluster of which only the settled states are seen. */
+export class Reference {
+  readonly stepper: Stepper;
+  /** The states that fit to everything seen so far. */
+  possible: State[];
+  readonly #maxStates: number;
+
+  constructor(stepper: Stepper, maxStates: number) {
+    this.stepper = stepper;
+    this.#maxStates = maxStates;
+    this.possible = [this.#beforeStart()];
+  }
+
+  /** Returns the settled states, or `null` when there are too many states to list them all. */
+  settle(): State[] | null {
+    const { stepper } = this;
+    stepper.filter = { events: false, controllersFirst: !stepper.world.options.races, preferredNodes: false };
+    const seen = new Set<string>();
+    const queue: State[] = [];
+    const arrive = (state: State) => {
+      state.sortPods();
+      const key = `${state.head.join()}|${state.pods.subarray(0, state.count).join()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      queue.push(state);
+    };
+    this.possible.forEach(arrive);
+    const settled: State[] = [];
+    for (let state = queue.pop(); state; state = queue.pop()) {
+      if (seen.size > this.#maxStates) return null;
+      stepper.current.copyFrom(state);
+      let moves = 0;
+      stepper.expand((step) => {
+        // A machine comes back only when the scenario says so.
+        if (isExternal(step) || step === Step.NodeBack) return;
+        moves++;
+        arrive(this.#copy(stepper.next));
+      });
+      if (moves === 0) settled.push(state);
+    }
+    this.possible = settled;
+    return settled;
+  }
+
+  /** Keeps the states that look like the cluster. */
+  keep(seen: Snapshot): number {
+    const text = seen.join('\n');
+    this.possible = this.possible.filter((state) => snapshotOfModel(this.stepper, state).join('\n') === text);
+    return this.possible.length;
+  }
+
+  apply(event: ClusterEvent): void {
+    this.possible = this.possible.flatMap((state) => this.#after(state, event));
+  }
+
+  #after(state: State, event: ClusterEvent): State[] {
+    const { stepper } = this;
+    const { codec, world } = stepper;
+    const flag = codec.layout.node;
+    const workload = 'workload' in event ? world.workloads[event.workload]! : null;
+    const change = (edit: (next: State) => void) => {
+      const next = this.#copy(state);
+      edit(next);
+      stepper.settle(next);
+      return [next];
+    };
+    switch (event.kind) {
+      case 'drain':
+        return change((next) => (next.head[flag + event.node]! |= NodeFlag.Cordoned | NodeFlag.Draining));
+      case 'uncordon':
+        return change((next) => (next.head[flag + event.node]! &= ~(NodeFlag.Cordoned | NodeFlag.Draining)));
+      case 'node-failure':
+        return change((next) => (next.head[flag + event.node]! |= NodeFlag.Down));
+      case 'node-back':
+        return this.#steps(
+          state,
+          (step, zone) => step === Step.NodeBack && zone === world.zoneOfNode[event.node],
+        );
+      case 'rollout':
+      case 'bad-rollout': {
+        const wanted = event.kind === 'rollout' ? Step.Rollout : Step.BadRollout;
+        return this.#steps(state, (step, subject) => step === wanted && subject === workload!.index);
+      }
+      case 'revert':
+        return this.#steps(state, (step, subject) => step === Step.Revert && subject === workload!.index);
+      case 'scale':
+        return change((next) => {
+          const at = codec.offset(workload!);
+          next.head[at + Word.Replicas] = event.replicas;
+          if (workload!.spec.kind === 'ReplicaSet') next.head[at + Word.Spec] = event.replicas;
+        });
+      case 'crash':
+        return [state];
+    }
+  }
+
+  #steps(state: State, isWanted: (step: Step, subject: number) => boolean): State[] {
+    const { stepper } = this;
+    stepper.filter = { events: true, controllersFirst: false, preferredNodes: false };
+    stepper.current.copyFrom(state);
+    const found: State[] = [];
+    stepper.expand((step, subject) => {
+      if (isWanted(step, subject)) found.push(this.#copy(stepper.next));
+    });
+    return found;
+  }
+
+  /** The number that the next version of a workload gets, or the version that a revert goes back to. */
+  nextRevision(event: ClusterEvent & { workload: number }): number | null {
+    const { codec, world } = this.stepper;
+    const [state] = this.#after(this.possible[0]!, event);
+    return state ? state.head[codec.offset(world.workloads[event.workload]!) + Word.Target]! : null;
+  }
+
+  /** The objects exist, but no controller has looked at them. */
+  #beforeStart(): State {
+    const { stepper } = this;
+    const { world, codec } = stepper;
+    const state = stepper.newState();
+    world.nodes.forEach((node, index) => {
+      if (node.unschedulable) state.head[codec.layout.node + index] = NodeFlag.Cordoned;
+    });
+    for (const { spec, index, firstKind } of world.workloads) {
+      const at = codec.offset(world.workloads[index]!);
+      state.head[at + Word.Replicas] = spec.replicas;
+      if (spec.kind === 'Pod') state.add(codec.pack(firstKind, -1, Phase.Unscheduled));
+      if (spec.kind === 'ReplicaSet') state.head[at + Word.Spec] = spec.replicas;
+    }
+    stepper.settle(state);
+    return state;
+  }
+
+  #copy(state: State): State {
+    const copy = this.stepper.newState();
+    copy.copyFrom(state);
+    return copy;
+  }
+}

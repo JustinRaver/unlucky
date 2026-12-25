@@ -171,15 +171,15 @@ function syncStatefulSetStep(stepper: Stepper, workload: ModelWorkload): void {
 }
 
 function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
-  const { world, codec, scheduler, current } = stepper;
+  const { world, codec, current } = stepper;
   const target = current.head[stepper.offset(workload) + Word.Target]!;
   const kind = kindOf(workload, target);
   const rules = world.rules[kind]!;
-  scheduler.prepare(current, kind);
   const codes: number[] = [];
   const nodes = world.nodes.map((_, node): DaemonNode => {
-    const allowed = rules.allowedNodes[node] === 1 && (stepper.flags(node) & NodeFlag.Detected) === 0;
-    return { eligible: allowed && scheduler.refusal(current, node) === 0, pods: [], terminating: false };
+    // Room and rules between pods do not matter here: a pod that does not fit waits for its node.
+    const eligible = rules.allowedNodes[node] === 1 && (stepper.flags(node) & NodeFlag.Detected) === 0;
+    return { eligible, pods: [], terminating: false };
   });
   for (let i = 0; i < current.count; i++) {
     const pod = current.pods[i]!;
@@ -202,7 +202,8 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
   );
   if (create.length + actions.replaceNow.length > 0) {
     const next = stepper.begin();
-    for (const node of create) next.add(codec.pack(kind, node, Phase.Bound));
+    const phase = world.constrainedPlacement ? Phase.Unscheduled : Phase.Bound;
+    for (const node of create) next.add(codec.pack(kind, node, phase));
     for (const node of actions.replaceNow) stepper.terminate(next, codes[node]!);
     stepper.commit(Step.SyncDaemonSet, workload.index, create.length);
   }
@@ -221,6 +222,8 @@ function scheduleSteps(stepper: Stepper): void {
     done = filter.controllersFirst && !filter.preferredNodes && !world.constrainedPlacement;
     const kind = codec.kind(pod);
     let nodes = scheduler.feasibleNodes(current, kind);
+    const pinned = stepper.pinnedNode(pod);
+    if (pinned >= 0) nodes = nodes.filter((node) => node === pinned);
     if (nodes.length === 0) {
       preemptSteps(stepper, pod, index);
       return;

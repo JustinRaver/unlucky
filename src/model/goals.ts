@@ -48,6 +48,6 @@ export function hasWantedState(stepper: Stepper, state: State, workload: ModelWo
   // The controller fills every node that it can; which nodes these are changes with the cluster.
   if (workloadKind === 'DaemonSet') return true;
   const replicas = state.head[at + Word.Replicas]!;
-  if (workload.autoscaler && replicas < workload.autoscaler.minReplicas) return false;
+  if (workload.autoscaler && replicas > 0 && replicas < workload.autoscaler.minReplicas) return false;
   return available === replicas;
 }

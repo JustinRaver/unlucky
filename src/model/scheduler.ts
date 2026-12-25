@@ -92,7 +92,7 @@ export class Scheduler {
       if (node < 0 || removed?.[i]) continue;
       const other = workloads[kinds[this.#codec.kind(pod)]!.workload]!;
       if (this.#codec.phase(pod) === Phase.Unscheduled) {
-        if (other.priority < own.priority) continue;
+        if (other.priority < own.priority || other.spec.kind === 'DaemonSet') continue;
         if (this.#codec.kind(pod) === kind && !ownNomination) {
           ownNomination = true;
           continue;

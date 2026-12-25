@@ -13,7 +13,7 @@ export interface SourceFile {
   text: string;
 }
 
-interface SourceObject {
+export interface SourceObject {
   json: JsonRecord;
   source: string;
   line: number;
@@ -41,7 +41,7 @@ export function parseManifests(files: SourceFile[]): Manifests {
   return manifests;
 }
 
-function readObjects(file: SourceFile): SourceObject[] {
+export function readObjects(file: SourceFile): SourceObject[] {
   const lines = new LineCounter();
   const objects: SourceObject[] = [];
   for (const document of parseAllDocuments(file.text, { lineCounter: lines, prettyErrors: true })) {

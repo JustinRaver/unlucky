@@ -94,6 +94,11 @@ export class Stepper {
     return this.world.workloads[this.world.kinds[this.codec.kind(pod)]!.workload]!;
   }
 
+  /** The only node for a pod of a DaemonSet, or -1. */
+  pinnedNode(pod: number): number {
+    return this.workloadOf(pod).spec.kind === 'DaemonSet' ? this.codec.node(pod) : -1;
+  }
+
   flags(node: number): number {
     return this.current.head[this.codec.layout.node + node]!;
   }

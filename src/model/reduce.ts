@@ -26,7 +26,7 @@ export interface ReducedCluster {
  * trace on the full cluster. Returns `null` when there is nothing to reduce.
  */
 export function reduceCluster(world: World): ReducedCluster | null {
-  if (world.contention) return null;
+  if (world.contention || world.workloads.some(({ spec }) => spec.kind === 'DaemonSet')) return null;
   const { budget } = world.options;
   const { nodeClass } = world.symmetry;
   // Nodes of several zones form one pool only when a single failure is all that can happen: the model treats

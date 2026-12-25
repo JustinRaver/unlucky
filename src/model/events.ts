@@ -48,6 +48,8 @@ function rollouts(stepper: Stepper, broken: boolean): void {
     const at = stepper.offset(workload);
     const next = stepper.begin();
     setTarget(next, at, workload, revision);
+    // The number may have belonged to a broken version whose pods are all gone.
+    next.head[at + Word.Broken]! &= ~(1 << revision);
     if (broken) next.head[at + Word.Broken]! |= 1 << revision;
     // `kubectl apply` writes the number from the manifest over the one from the autoscaler.
     if (workload.autoscaler && workload.spec.replicasInManifest) {

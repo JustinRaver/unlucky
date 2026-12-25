@@ -6,9 +6,11 @@ import type {
   DisruptionBudget,
   Manifests,
   NodeSpec,
+  PodTemplate,
   Quota,
   Resources,
   Service,
+  Toleration,
   Workload,
 } from '../manifest/types.ts';
 import { resolveFenceposts } from './deployment.ts';
@@ -143,7 +145,7 @@ export function compileWorld(
     kinds.map((kind, index) => ({
       namespace: namespaceOf(index),
       labels: labels[index]!,
-      template: workloads[kind.workload]!.spec.template,
+      template: schedulingTemplate(workloads[kind.workload]!.spec),
       group: spreadGroup(workloads[kind.workload]!, kind),
     })),
     nodes,
@@ -223,6 +225,26 @@ export function compileWorld(
 
 export function kindOf(workload: ModelWorkload, revision: number, ordinal = 0): number {
   return workload.firstKind + revision * workload.ordinals + ordinal;
+}
+
+/** pkg/controller/daemon/util/daemonset_util.go AddOrUpdateDaemonPodTolerations */
+const DAEMON_TOLERATIONS: Toleration[] = [
+  ...['not-ready', 'unreachable'].map((name) => ({ name, effect: 'NoExecute' })),
+  ...['disk-pressure', 'memory-pressure', 'pid-pressure', 'unschedulable'].map((name) => ({
+    name,
+    effect: 'NoSchedule',
+  })),
+].map(({ name, effect }) => ({
+  key: `node.kubernetes.io/${name}`,
+  operator: 'Exists',
+  value: '',
+  effect,
+  seconds: null,
+}));
+
+function schedulingTemplate({ kind, template }: Workload): PodTemplate {
+  if (kind !== 'DaemonSet') return template;
+  return { ...template, tolerations: [...template.tolerations, ...DAEMON_TOLERATIONS] };
 }
 
 /** helper.DefaultSelector takes the selector of the owner, which holds the revision only for a ReplicaSet. */

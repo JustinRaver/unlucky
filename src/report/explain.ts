@@ -140,7 +140,9 @@ export class Explainer {
       if (codec.phase(pod) !== Phase.Unscheduled || !isMeant(kind)) return;
       scheduler.prepare(state, kind);
       const answers = new Map<Refusal, string[]>();
+      const pinned = this.#stepper.pinnedNode(pod);
       for (let node = 0; node < world.nodes.length; node++) {
+        if (pinned >= 0 && node !== pinned) continue;
         const answer = scheduler.refusal(state, node);
         answers.set(answer, [...(answers.get(answer) ?? []), world.nodes[node]!.name]);
       }

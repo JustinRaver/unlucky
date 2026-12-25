@@ -8,12 +8,23 @@ export function worldSteps(stepper: Stepper): void {
   kubeletSteps(stepper);
   drainSteps(stepper);
   failureSteps(stepper);
+  autoscalerSteps(stepper);
+}
+
+/**
+ * Without any metric the autoscaler still keeps the size between its limits, but it leaves a workload with 0
+ * replicas alone: pkg/controller/podautoscaler/horizontal.go reconcileAutoscaler.
+ */
+function autoscalerSteps(stepper: Stepper): void {
   for (const workload of stepper.world.workloads) {
     if (!workload.autoscaler) continue;
     const at = stepper.offset(workload) + Word.Replicas;
-    if (stepper.current.head[at]! >= workload.autoscaler.minReplicas) continue;
-    stepper.begin().head[at] = workload.autoscaler.minReplicas;
-    stepper.commit(Step.AutoscalerRestores, workload.index, workload.autoscaler.minReplicas);
+    const now = stepper.current.head[at]!;
+    const { minReplicas, maxReplicas } = workload.autoscaler;
+    const allowed = Math.min(maxReplicas, Math.max(minReplicas, now));
+    if (now === 0 || now === allowed) continue;
+    stepper.begin().head[at] = allowed;
+    stepper.commit(Step.AutoscalerRestores, workload.index, allowed);
   }
 }
 

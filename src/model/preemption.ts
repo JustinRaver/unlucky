@@ -31,8 +31,10 @@ export function planPreemption(
   const nominated = codec.node(pod);
   if (nominated >= 0 && waitsForVictims(codec, state, nominated, priorityOf, own.priority)) return [];
 
+  const isPinned = own.spec.kind === 'DaemonSet';
   const plans: PreemptionPlan[] = [];
   for (let node = 0; node < world.nodes.length; node++) {
+    if (isPinned && node !== nominated) continue;
     const candidates: number[] = [];
     for (let i = 0; i < state.count; i++) {
       const other = state.pods[i]!;

@@ -1,0 +1,105 @@
+/** The few calls to the Kubernetes API that the replay needs, over the plain HTTP port of kwok. */
+
+export interface Meta {
+  name: string;
+  namespace?: string;
+  uid?: string;
+  generation?: number;
+  resourceVersion?: string;
+  creationTimestamp?: string;
+  deletionTimestamp?: string;
+  labels?: Record<string, string>;
+  annotations?: Record<string, string>;
+  ownerReferences?: { kind: string; name: string; uid: string; controller?: boolean }[];
+}
+
+export interface KubeObject {
+  apiVersion?: string;
+  kind?: string;
+  metadata: Meta;
+  spec?: Record<string, unknown>;
+  status?: Record<string, unknown>;
+}
+
+const PLURALS: Record<string, string> = {
+  Deployment: '/apis/apps/v1/%/deployments',
+  ReplicaSet: '/apis/apps/v1/%/replicasets',
+  StatefulSet: '/apis/apps/v1/%/statefulsets',
+  DaemonSet: '/apis/apps/v1/%/daemonsets',
+  Pod: '/api/v1/%/pods',
+  Service: '/api/v1/%/services',
+  ResourceQuota: '/api/v1/%/resourcequotas',
+  ServiceAccount: '/api/v1/%/serviceaccounts',
+  EndpointSlice: '/apis/discovery.k8s.io/v1/%/endpointslices',
+  PodDisruptionBudget: '/apis/policy/v1/%/poddisruptionbudgets',
+  HorizontalPodAutoscaler: '/apis/autoscaling/v2/%/horizontalpodautoscalers',
+  Namespace: '/api/v1/namespaces',
+  Node: '/api/v1/nodes',
+  PriorityClass: '/apis/scheduling.k8s.io/v1/priorityclasses',
+};
+
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class KubeApi {
+  readonly #base: string;
+
+  constructor(base: string) {
+    this.#base = base;
+  }
+
+  path(kind: string, namespace: string, name = ''): string {
+    const pattern = PLURALS[kind];
+    if (!pattern) throw new Error(`the replay does not know the kind ${kind}`);
+    const collection = pattern.replace('/%', namespace ? `/namespaces/${namespace}` : '');
+    return name ? `${collection}/${name}` : collection;
+  }
+
+  async list(kind: string, namespace = ''): Promise<KubeObject[]> {
+    return ((await this.request('GET', this.path(kind, namespace))) as { items: KubeObject[] }).items;
+  }
+
+  create(object: KubeObject, namespace = ''): Promise<KubeObject> {
+    return this.request('POST', this.path(object.kind!, namespace), object) as Promise<KubeObject>;
+  }
+
+  /** A strategic merge patch, like `kubectl patch`. */
+  patch(kind: string, namespace: string, name: string, patch: object, subresource = ''): Promise<unknown> {
+    const path = this.path(kind, namespace, name) + (subresource && `/${subresource}`);
+    return this.request('PATCH', path, patch, 'application/strategic-merge-patch+json');
+  }
+
+  /** Returns the HTTP status: 201 when the pod may go, 429 and 500 when a budget is in the way, 404 when it is gone. */
+  async evict(namespace: string, name: string): Promise<{ status: number; message: string }> {
+    const eviction = { apiVersion: 'policy/v1', kind: 'Eviction', metadata: { name, namespace } };
+    try {
+      await this.request('POST', `${this.path('Pod', namespace, name)}/eviction`, eviction);
+      return { status: 201, message: '' };
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (![404, 429, 500].includes(error.status)) throw error;
+      return { status: error.status, message: error.message };
+    }
+  }
+
+  async request(method: string, path: string, body?: object, type = 'application/json'): Promise<unknown> {
+    const response = await fetch(this.#base + path, {
+      method,
+      ...(body ? { body: JSON.stringify(body), headers: { 'content-type': type } } : {}),
+    });
+    const text = await response.text();
+    if (response.ok) return JSON.parse(text);
+    let message = text;
+    try {
+      message = (JSON.parse(text) as { message?: string }).message ?? text;
+    } catch {
+      // The proxy answers with plain text when the API server does not respond.
+    }
+    throw new ApiError(response.status, `${method} ${path}: ${response.status} ${message}`);
+  }
+}
