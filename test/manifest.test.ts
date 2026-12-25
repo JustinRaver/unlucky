@@ -103,3 +103,14 @@ test('nodes', () => {
   assert.deepEqual(nodes[0]!.taints, [{ key: 'gpu', value: 'yes', effect: 'NoSchedule' }]);
   assert.throws(() => parseClusterFile('nodes:\n  - {cpus: 4}\n', 'cluster.yaml'), /unknown field "cpus"/);
 });
+
+test('host ports, claims and DaemonSet surges are reported, their defaults are not', () => {
+  const pod = `
+      hostNetwork: false
+      volumes: [{name: a, emptyDir: {}}, {name: b, persistentVolumeClaim: {claimName: b}}]
+      initContainers: [{name: init, image: web, ports: [{containerPort: 80, hostPort: 80}]}]`;
+  assert.deepEqual(
+    parse(deployment('', pod)).notes.map(({ path }) => path.replace('spec.template.spec.', '')),
+    ['volumes[].persistentVolumeClaim', 'initContainers[].ports[].hostPort'],
+  );
+});

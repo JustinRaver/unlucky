@@ -39,7 +39,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test 'test/*.test.ts'",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "conformance": "node conformance/run.ts",
+    "bench": "node bench/run.ts"
   },
   "dependencies": {
     "yaml": "2.9.1"

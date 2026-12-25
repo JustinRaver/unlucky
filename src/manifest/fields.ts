@@ -3,6 +3,7 @@ import type { Json } from './access.ts';
 /** `true`: the model uses it or it cannot change availability. A text: the reason why the model differs. */
 type FieldRule = true | string | FieldTree;
 interface FieldTree {
+  /** `*` is the rule for all fields that the tree does not name. */
   [field: string]: FieldRule;
 }
 
@@ -40,6 +41,8 @@ const podAffinity: FieldTree = {
   preferredDuringSchedulingIgnoredDuringExecution: { weight: true, podAffinityTerm },
 };
 
+const HOST_PORT = 'two pods with the same host port cannot share a node; the model does not know host ports';
+
 const container: FieldTree = {
   name: true,
   image: true,
@@ -49,7 +52,7 @@ const container: FieldTree = {
   workingDir: true,
   env: true,
   envFrom: true,
-  ports: true,
+  ports: { name: true, containerPort: true, protocol: true, hostIP: true, hostPort: HOST_PORT },
   resources: {
     requests: true,
     limits: true,
@@ -70,6 +73,8 @@ const container: FieldTree = {
   restartPolicy: true,
   resizePolicy: true,
 };
+
+const VOLUME_CLAIM = 'the model assumes storage that every node can reach; a zonal volume pins its pod';
 
 const podSpec: FieldTree = {
   containers: container,
@@ -119,8 +124,8 @@ const podSpec: FieldTree = {
   hostIPC: true,
   hostUsers: true,
   os: true,
-  volumes: true,
-  hostNetwork: 'two pods with the same host port cannot share a node; the model does not know host ports',
+  volumes: { persistentVolumeClaim: VOLUME_CLAIM, ephemeral: VOLUME_CLAIM, '*': true },
+  hostNetwork: HOST_PORT,
   runtimeClassName: 'the overhead and node selector of a RuntimeClass are not modelled',
   schedulerName: 'the model assumes the default scheduler',
   schedulingGates: 'the model assumes that somebody removes the gates at once',
@@ -171,8 +176,7 @@ export const KNOWN_FIELDS: Record<string, FieldTree> = {
       minReadySeconds: true,
       revisionHistoryLimit: true,
       ordinals: true,
-      volumeClaimTemplates:
-        'the model assumes storage that every node can reach; a zonal volume pins its pod',
+      volumeClaimTemplates: VOLUME_CLAIM,
       persistentVolumeClaimRetentionPolicy: true,
     },
     status: workloadStatus,
@@ -181,7 +185,13 @@ export const KNOWN_FIELDS: Record<string, FieldTree> = {
     spec: {
       selector: labelSelector,
       template: podTemplate,
-      updateStrategy: { type: true, rollingUpdate: { maxUnavailable: true, maxSurge: true } },
+      updateStrategy: {
+        type: true,
+        rollingUpdate: {
+          maxUnavailable: true,
+          maxSurge: 'the model replaces the pods of a DaemonSet without surge',
+        },
+      },
       minReadySeconds: true,
       revisionHistoryLimit: true,
     },
@@ -262,7 +272,8 @@ export function findUnknownFields(kind: string, object: Json): { path: string; r
 }
 
 function walk(value: Json, rule: FieldRule, path: string, found: { path: string; reason: string }[]): void {
-  if (rule === true || value === null) return;
+  // Zero and false say in words what the default says anyway.
+  if (rule === true || value === null || value === 0 || value === false) return;
   if (typeof rule === 'string') {
     if (!found.some((entry) => entry.path === path)) found.push({ path, reason: rule });
     return;
@@ -274,6 +285,6 @@ function walk(value: Json, rule: FieldRule, path: string, found: { path: string;
   if (typeof value !== 'object') return;
   for (const [field, child] of Object.entries(value)) {
     const childPath = path === '' ? field : `${path}.${field}`;
-    walk(child, rule[field] ?? 'the model does not know this field', childPath, found);
+    walk(child, rule[field] ?? rule['*'] ?? 'the model does not know this field', childPath, found);
   }
 }

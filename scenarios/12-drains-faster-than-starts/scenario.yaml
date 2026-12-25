@@ -1,5 +1,5 @@
 title: Drains one after the other are faster than the start of the pods
-source: https://tanzu.vmware.com/developer/
+source: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#pdb-example
 flags: --allow drain --budget 3
 expect:
   kind: outage
