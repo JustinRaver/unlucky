@@ -4,7 +4,14 @@ import { eventSteps, revertSteps } from './events.ts';
 import { Scheduler } from './scheduler.ts';
 import { Codec, NodeFlag, Phase, State, Word } from './state.ts';
 import type { Step } from './steps.ts';
-import { kindOf, type ModelBudget, type ModelQuota, type ModelWorkload, type World } from './world.ts';
+import {
+  kindOf,
+  type ModelBudget,
+  type ModelQuota,
+  type ModelWorkload,
+  type PodClass,
+  type World,
+} from './world.ts';
 import { worldSteps } from './world-steps.ts';
 
 export interface StepFilter {
@@ -95,6 +102,10 @@ export class Stepper {
     return this.world.workloads[this.world.kinds[this.codec.kind(pod)]!.workload]!;
   }
 
+  classOf(pod: number): PodClass {
+    return this.world.kinds[this.codec.kind(pod)]!.pod;
+  }
+
   /** The only node for a pod of a DaemonSet, or -1. */
   pinnedNode(pod: number): number {
     return this.workloadOf(pod).spec.kind === 'DaemonSet' ? this.codec.node(pod) : -1;
@@ -163,14 +174,19 @@ export class Stepper {
     return { disruptionsAllowed: status.disruptionsAllowed, healthy: isHealthy(status) };
   }
 
-  /** How many more pods of the workload the quotas of its namespace accept. */
-  quotaRoom(state: State, workload: ModelWorkload): number {
-    if (workload.rejection !== null) return 0;
+  /** How many more pods of a revision, normally the wanted one, the quotas of the namespace accept. */
+  quotaRoom(
+    state: State,
+    workload: ModelWorkload,
+    revision = state.head[this.offset(workload) + Word.Target]!,
+  ): number {
+    const { rejection, requests } = this.world.kinds[kindOf(workload, revision)]!.pod;
+    if (rejection !== null) return 0;
     let room = Infinity;
     for (const quota of workload.quotas) {
       this.world.resourceNames.forEach((name, resource) => {
         const hard = quota.spec.hard[name];
-        const own = workload.requests[resource]!;
+        const own = requests[resource]!;
         if (hard === undefined || own === 0) return;
         room = Math.min(room, Math.floor((hard - this.#quotaUsed(state, quota, resource)) / own));
       });
@@ -221,7 +237,7 @@ export class Stepper {
       const overdue =
         this.codec.phase(pod) === Phase.Terminating &&
         (state.head[this.codec.layout.node + node]! & NodeFlag.Down) !== 0;
-      if (!overdue) used += this.workloadOf(pod).requests[resource]!;
+      if (!overdue) used += this.classOf(pod).requests[resource]!;
     }
     return used;
   }

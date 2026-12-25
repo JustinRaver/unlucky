@@ -9,6 +9,8 @@ export type Command = (typeof COMMANDS)[number];
 export interface Arguments {
   command: Command;
   paths: string[];
+  /** The manifests that run already, for a check of the change to `paths`. */
+  before: string[];
   nodes: number | null;
   zones: number | null;
   cpu: string | null;
@@ -33,6 +35,11 @@ Usage
   unlucky [check] <files, folders or - for stdin>   look for a way to an outage or to a stuck drain
   unlucky fix     <files, folders or ->             also look for the smallest change that prevents it
   unlucky replay  <files, folders or ->             repeat what it found on a real control plane (needs Docker)
+
+A change instead of a state
+  --before <file, folder or ->
+                            what runs now: unlucky starts there, applies the other manifests in one step and
+                            searches on; repeat it for more files. git show main:app.yaml | unlucky --before - app.yaml
 
 Cluster (default: 3 nodes in 3 zones, with room for everything)
   --nodes <n>  --zones <n>  --cpu <4>  --memory <16Gi>
@@ -98,10 +105,16 @@ export function readArguments(argv: string[]): Arguments {
   if (values.namespace !== undefined && values['from-context'] === undefined) {
     throw new InputError('--namespace works only together with --from-context');
   }
+  const paths = command ? positionals.slice(1) : positionals;
+  const before = values.before ?? [];
+  if ([...paths, ...before].filter((path) => path === '-').length > 1) {
+    throw new InputError('only one of the inputs can be -, because there is only one stdin');
+  }
   const { defaultMinReady, minReady } = readMinimums(values.min ?? []);
   return {
     command: command ?? 'check',
-    paths: command ? positionals.slice(1) : positionals,
+    paths,
+    before,
     nodes: count(values.nodes, '--nodes', 1),
     zones: count(values.zones, '--zones', 1),
     cpu: values.cpu ?? null,
@@ -146,6 +159,7 @@ function parse(args: string[]) {
       args,
       allowPositionals: true,
       options: {
+        before: { ...text, multiple: true },
         nodes: text,
         zones: text,
         cpu: text,

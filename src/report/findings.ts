@@ -7,7 +7,7 @@ import { initialStates } from '../model/initial.ts';
 import { Phase, type State } from '../model/state.ts';
 import { Step } from '../model/steps.ts';
 import { Stepper } from '../model/stepper.ts';
-import { sameState, type Trace, type TraceStep } from '../search/trace.ts';
+import { rootOf, sameState, type Trace, type TraceStep } from '../search/trace.ts';
 import { Explainer } from './explain.ts';
 import type { Finding, ObjectRef, Placement, StoryTrace } from './types.ts';
 import { listOf, Narrator } from './words.ts';
@@ -86,7 +86,7 @@ function describeFinding(
   switch (property.kind) {
     case 'outage': {
       const service = world.services[property.service]!;
-      const atStart = readyEndpoints(stepper, trace.start, service);
+      const atStart = readyEndpoints(stepper, rootOf(trace), service);
       return {
         kind: 'outage',
         object: refToService(service.spec),
@@ -118,9 +118,10 @@ function describeFinding(
     }
     case 'stuck-workload': {
       const workload = world.workloads[property.workload]!;
-      const isRollout = trace.steps.some(
-        ({ step, subject }) =>
-          (step === Step.Rollout || step === Step.BadRollout) && subject === workload.index,
+      const isRollout = trace.steps.some(({ step, subject }) =>
+        step === Step.Apply
+          ? workload.spec.oldTemplate !== undefined
+          : (step === Step.Rollout || step === Step.BadRollout) && subject === workload.index,
       );
       return {
         kind: isRollout ? 'stuck-rollout' : 'stuck-workload',
@@ -160,7 +161,7 @@ function tellStory({ stepper, trace, confirmed }: Way, isLikely: boolean): Story
   });
   return {
     start: placements(stepper, trace),
-    unlikelyPlacement: unlikelyPlacement || (!isLikely && !isLikelyStart(stepper, trace.start)),
+    unlikelyPlacement: unlikelyPlacement || (!isLikely && !isLikelyStart(stepper, rootOf(trace))),
     confirmed,
     steps,
   };

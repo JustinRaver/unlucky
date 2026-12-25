@@ -9,6 +9,8 @@ import type { Arguments } from './args.ts';
 
 export interface Input {
   files: SourceFile[];
+  /** What runs before the change; empty when there is none. */
+  oldFiles: SourceFile[];
   manifests: Manifests;
   nodes: NodeSpec[];
 }
@@ -27,11 +29,18 @@ export function readInput(args: Arguments): Input {
     throw new InputError('give files or folders with manifests, or - to read them from stdin; see --help');
   }
   const files = args.paths.flatMap(readPath);
+  const oldFiles = args.before.flatMap(readPath);
   if (args.context !== null && args.paths.length === 0) files.push(readObjects(args));
   if (files.length === 0) throw new InputError(`no .yaml, .yml or .json file in ${args.paths.join(', ')}`);
   const manifests = parseManifests(files);
   requireWorkload(manifests);
-  return { files, manifests, nodes: readNodes(args, manifests) };
+  if (args.before.length > 0) {
+    if (oldFiles.length === 0)
+      throw new InputError(`no .yaml, .yml or .json file in ${args.before.join(', ')}`);
+    manifests.before = parseManifests(oldFiles);
+    requireWorkload(manifests.before);
+  }
+  return { files, oldFiles, manifests, nodes: readNodes(args, manifests) };
 }
 
 function readNodes(args: Arguments, manifests: Manifests): NodeSpec[] {

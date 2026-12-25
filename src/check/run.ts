@@ -1,4 +1,4 @@
-import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
+import type { Manifests, NodeSpec, Service, Workload } from '../manifest/types.ts';
 import { splitGroups } from '../model/groups.ts';
 import type { ModelOptions } from '../model/options.ts';
 import { firstWaiting } from '../model/initial.ts';
@@ -42,6 +42,8 @@ export interface Outcome {
   found: Found[];
   blocked: Blocked[];
   unfinished: Unfinished[];
+  /** Services that were down before the change and right after it, so nothing was said about them. */
+  downServices: Service[];
   groups: number;
   states: number;
   transitions: number;
@@ -63,6 +65,7 @@ export class Runner {
     found: [],
     blocked: [],
     unfinished: [],
+    downServices: [],
     groups: 0,
     states: 0,
     transitions: 0,
@@ -231,6 +234,9 @@ export class Runner {
     const result = search.run(this.#hooks.stopAtFirst);
     this.#outcome.states += search.states;
     this.#outcome.transitions += search.transitions;
+    for (const service of result.downServices) {
+      if (!this.#outcome.downServices.includes(service)) this.#outcome.downServices.push(service);
+    }
     return { search, result };
   }
 

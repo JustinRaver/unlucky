@@ -37,10 +37,20 @@ export function renderText(report: Report, options: TextOptions): string {
   return `${new TextReport(report, options).render().replaceAll(NO_BREAK, ' ')}\n`;
 }
 
+function beginsWithChange({ steps }: StoryTrace): boolean {
+  return steps[0]?.step === 'apply';
+}
+
 /** One sentence that stands for the finding, without its reasons. */
 export function headline(finding: Finding): string {
-  const { title: name, ready, minReady, events, node } = finding;
-  const takes = events === 0 ? 'It needs no event for this.' : `It takes ${count(events, 'ordinary event')}.`;
+  const { title: name, ready, minReady, events, node, trace } = finding;
+  const takes = beginsWithChange(trace)
+    ? events === 0
+      ? 'The change alone is enough.'
+      : `After the change it takes ${count(events, 'ordinary event')}.`
+    : events === 0
+      ? 'It needs no event for this.'
+      : `It takes ${count(events, 'ordinary event')}.`;
   switch (finding.kind) {
     case 'outage':
       return `${name} can have ${count(ready!, 'ready pod')}${minReady! > 1 ? ` (the minimum is ${minReady})` : ''}. ${takes}`;
@@ -149,7 +159,7 @@ class TextReport {
       for (const text of finding.why) lines.push(...wrap(text, this.#width, '    '));
     }
     if (finding.trace.unlikelyPlacement && finding.unlikely === null) {
-      const events = finding.likely?.steps.filter((step) => step.event).length ?? 0;
+      const events = finding.likely?.steps.filter(({ event, step }) => event && step !== 'apply').length ?? 0;
       const more = finding.likely
         ? `With the nodes that it prefers it takes ${count(events, 'event')}:`
         : 'No way was found with only the nodes that it prefers.';

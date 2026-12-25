@@ -1,6 +1,7 @@
 import type { State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import type { Step } from '../model/steps.ts';
+import type { Change } from '../model/change.ts';
+import { Step } from '../model/steps.ts';
 import type { SearchResult } from './search.ts';
 
 export interface TraceStep {
@@ -53,6 +54,19 @@ export function rebuildTrace(stepper: Stepper, result: SearchResult, target: num
     state = (found as TraceStep).after;
   }
   return { start, steps };
+}
+
+/** Puts the change that a search begins with in front of the trace. */
+export function withChange({ start, steps }: Trace, changes: Change[]): Trace {
+  const change = changes.find(({ after }) => sameState(after, start));
+  if (!change) throw new Error('the trace does not begin with the change; please report this bug');
+  const { before, after, victims } = change;
+  return { start: before, steps: [{ step: Step.Apply, subject: 0, detail: 0, victims, after }, ...steps] };
+}
+
+/** The state in which the search began. */
+export function rootOf({ start, steps }: Trace): State {
+  return steps[0]?.step === Step.Apply ? steps[0].after : start;
 }
 
 export function sameState(a: State, b: State): boolean {

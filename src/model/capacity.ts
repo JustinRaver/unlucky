@@ -1,13 +1,19 @@
 import { resolveFenceposts } from './deployment.ts';
 import type { ModelOptions } from './options.ts';
 import type { SchedulingRules } from './scheduling.ts';
-import type { ModelWorkload } from './world.ts';
+import type { ModelWorkload, PodClass } from './world.ts';
+
+interface UsedTemplate {
+  workload: ModelWorkload;
+  rules: SchedulingRules;
+  pod: PodClass;
+}
 
 /** What the bounds below need to know about a cluster and its workloads. */
 export interface Cluster {
   workloads: ModelWorkload[];
-  /** Rules of the first pod kind of each workload; the kinds of a workload differ only in their labels. */
-  rules: SchedulingRules[];
+  /** One for each pod template; other pod kinds of a workload differ only in their labels. */
+  templates: UsedTemplate[];
   nodes: number;
   /** Size of the largest zone, which one event can take away. */
   largestZone: number;
@@ -51,15 +57,15 @@ export function canFillNode(cluster: Cluster): boolean {
 export function canStarve(cluster: Cluster): boolean {
   if (!isLimited(cluster)) return false;
   if (hasUnboundedPods(cluster)) return true;
-  return cluster.workloads.some((workload, index) => {
+  return cluster.templates.some((template) => {
     for (let changes = 0; changes <= cluster.options.budget; changes++) {
-      if (isStarved(cluster, workload, cluster.rules[index]!, changes)) return true;
+      if (isStarved(cluster, template, changes)) return true;
     }
     return false;
   });
 }
 
-function isStarved(cluster: Cluster, workload: ModelWorkload, rules: SchedulingRules, changes: number) {
+function isStarved(cluster: Cluster, { workload, rules, pod }: UsedTemplate, changes: number) {
   const { nodes, room, resources, options } = cluster;
   const allowed = Array.from({ length: nodes }, (_, node) => node).filter((node) => rules.allowedNodes[node]);
   if (allowed.length === 0) return false;
@@ -69,7 +75,7 @@ function isStarved(cluster: Cluster, workload: ModelWorkload, rules: SchedulingR
     : Math.max(1, allowed.length - nodesAway(cluster, options.budget - changes));
   let blocked = 0;
   for (let r = 0; r < resources; r++) {
-    const own = workload.requests[r]!;
+    const own = pod.requests[r]!;
     if (own === 0) continue;
     const others = demand(cluster, r, changes, needsOneNode ? 1 : nodes) - own;
     const spare = Math.min(...allowed.map((node) => room[node * resources + r]!)) - own;
@@ -81,19 +87,23 @@ function isStarved(cluster: Cluster, workload: ModelWorkload, rules: SchedulingR
 }
 
 /** Most of a resource that all pods can ask for at one time, on `nodes` nodes together, after some changes. */
-function demand({ workloads, options }: Cluster, resource: number, changes: number, nodes: number): number {
+function demand(cluster: Cluster, resource: number, changes: number, nodes: number): number {
+  const { workloads, templates, options } = cluster;
   let total = 0;
   let largestGrowth = 0;
   for (const workload of workloads) {
-    const request = workload.requests[resource]!;
+    const own = templates.filter((template) => template.workload === workload);
+    const request = Math.max(...own.map(({ pod }) => pod.requests[resource]!));
     total += request * (workload.spec.kind === 'DaemonSet' ? nodes : workload.mostReplicas);
     largestGrowth = Math.max(largestGrowth, request * growth(workload, options));
+    // A change reaches all workloads at the same moment.
+    if (workload.spec.oldTemplate) total += request * growth(workload, WITH_ROLLOUT);
   }
   return total + changes * largestGrowth;
 }
 
 /** By how much one event can raise the wanted sizes of the ReplicaSets of a workload, all steps after it included. */
-function growth(workload: ModelWorkload, { events }: ModelOptions): number {
+function growth(workload: ModelWorkload, { events }: Pick<ModelOptions, 'events'>): number {
   const { spec, autoscaler } = workload;
   if (spec.kind !== 'Deployment' && spec.kind !== 'ReplicaSet') return 0;
   const most = workload.mostReplicas;
@@ -104,6 +114,8 @@ function growth(workload: ModelWorkload, { events }: ModelOptions): number {
   const versions = rollout ? most * (events.has('bad-rollout') ? 2 : 1) + scaled : 0;
   return Math.max(versions, events.has('scale-up') ? scaled : 0);
 }
+
+const WITH_ROLLOUT: Pick<ModelOptions, 'events'> = { events: new Set(['rollout']) };
 
 /** Most nodes that this many events can take away at one time. */
 function nodesAway({ options, largestZone }: Cluster, events: number): number {
@@ -132,18 +144,16 @@ function isLimited({ room }: Cluster): boolean {
 }
 
 /** Two ways to leave stopping pods on nodes that still accept pods, without an end that depends on the events. */
-function hasUnboundedPods({ workloads, rules }: Cluster): boolean {
-  return workloads.some((workload, index) => {
-    const { toleratesUnschedulable, toleratesUnreachable } = rules[index]!;
+function hasUnboundedPods({ templates }: Cluster): boolean {
+  return templates.some(({ workload, rules, pod }) => {
+    const { toleratesUnschedulable, toleratesUnreachable } = rules;
     const returnsAtOnce =
       workload.spec.kind !== 'DaemonSet' &&
       workload.spec.kind !== 'Pod' &&
-      (toleratesUnschedulable || (toleratesUnreachable && workload.unreachableSeconds !== null));
+      (toleratesUnschedulable || (toleratesUnreachable && pod.unreachableSeconds !== null));
     // A pod can push out others because of a rule about pods, too, and their controllers create them again.
     const preempts =
-      workload.preempts &&
-      hasPodRules(rules[index]!) &&
-      workloads.some(({ priority }) => priority < workload.priority);
+      pod.preempts && hasPodRules(rules) && templates.some((other) => other.pod.priority < pod.priority);
     return returnsAtOnce || preempts;
   });
 }

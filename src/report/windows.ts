@@ -16,7 +16,8 @@ export function openWindow(stepper: Stepper, state: State): string {
     const pod = state.pods[i]!;
     const phase = codec.phase(pod);
     if (phase === Phase.Unscheduled || phase === Phase.Terminating) continue;
-    const { spec, unreachableSeconds } = stepper.workloadOf(pod);
+    const { spec } = stepper.workloadOf(pod);
+    const { unreachableSeconds } = stepper.classOf(pod);
     const flags = flagsOf(codec.node(pod));
     if (flags & NodeFlag.Detected && unreachableSeconds !== null) waiting.add(unreachableSeconds);
     const isOnItsWay = (phase === Phase.Bound || phase === Phase.Unready) && !stepper.isBroken(state, pod);

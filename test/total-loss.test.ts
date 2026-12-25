@@ -49,7 +49,7 @@ test('the first toleration that matches says how long a pod stays on a dead node
   const unreachable = { key: 'node.kubernetes.io/unreachable', operator: 'Exists', effect: 'NoExecute' };
   const tolerations = [{ ...unreachable, tolerationSeconds: 90 }, { operator: 'Exists' }, { ...unreachable }];
   const secondsWith = (list: object[]) =>
-    stepperFor([workload('web', {}, { tolerations: list })]).world.workloads[0]!.unreachableSeconds;
+    stepperFor([workload('web', {}, { tolerations: list })]).world.kinds[0]!.pod.unreachableSeconds;
   assert.equal(secondsWith(tolerations), 90);
   assert.equal(secondsWith(tolerations.toReversed()), null);
 });

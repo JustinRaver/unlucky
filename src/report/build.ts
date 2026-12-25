@@ -5,7 +5,7 @@ import { noteOldStatuses } from '../check/old-status.ts';
 import { chooseScope } from '../check/scope.ts';
 import type { Way } from '../check/ways.ts';
 import { defaultNodes } from '../manifest/cluster.ts';
-import type { Manifests, NodeSpec } from '../manifest/types.ts';
+import type { FieldNote, Manifests, NodeSpec, Service } from '../manifest/types.ts';
 import { minimumOf } from '../model/world.ts';
 import { boundsOf, describeBounds } from './bounds.ts';
 import { cannotStart, FindingBuilder, refToService } from './findings.ts';
@@ -71,12 +71,23 @@ export function check(
       groups: outcome.groups,
     },
     unfinished: outcome.unfinished,
-    notes: [...scope.notes, ...noteOldStatuses(scope.manifests, nodes, options.model)],
+    notes: [
+      ...scope.notes,
+      ...noteOldStatuses(scope.manifests, nodes, options.model),
+      ...outcome.downServices.map(noteDown),
+    ],
     skippedKinds: [...manifests.skippedKinds].map(([kind, count]) => ({ kind, count })),
     skippedFiles: manifests.skippedFiles,
     covered: '',
   };
   return { ...report, covered: describeBounds(report), verdict: verdictOf(report) };
+}
+
+function noteDown({ standsFor, name, namespace, source }: Service): FieldNote {
+  const reason =
+    'does not have its ready pods yet when the change is applied, so nothing can take it down; check the new ' +
+    'manifests also without the old ones';
+  return { object: `${standsFor ?? 'Service'}/${name}`, namespace, path: '', reason, source };
 }
 
 /** What a reader learns most from comes first. */

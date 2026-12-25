@@ -1,7 +1,8 @@
-import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
+import type { Manifests, NodeSpec, Service, Workload } from '../manifest/types.ts';
 import { initialStates, type InitialStates } from '../model/initial.ts';
 import type { ModelOptions } from '../model/options.ts';
 import { reduceCluster } from '../model/reduce.ts';
+import type { Change } from '../model/change.ts';
 import type { State } from '../model/state.ts';
 import { Stepper } from '../model/stepper.ts';
 import { isEvent } from '../model/steps.ts';
@@ -14,7 +15,7 @@ import {
   type SearchResult,
 } from '../search/search.ts';
 import type { Allowance } from './allowance.ts';
-import { rebuildTrace, type Trace } from '../search/trace.ts';
+import { rebuildTrace, type Trace, withChange } from '../search/trace.ts';
 
 export interface GroupOptions {
   model: ModelOptions;
@@ -40,6 +41,8 @@ export interface GroupResult {
   states: number;
   transitions: number;
   complete: boolean;
+  /** Services that are down before a change and right after it; the search says nothing about them. */
+  downServices: Service[];
 }
 
 /** Enough to find the likely version of a trace, which has few events; not enough to prove anything. */
@@ -68,19 +71,32 @@ export class GroupSearch {
     const start = this.#start(full);
     if (!start.complete || start.states.length === 0) {
       const { stuck, complete } = start;
-      return { ways: [], cannotStart: stuck && { stepper: full, state: stuck }, ...this.#totals(complete) };
+      return {
+        ways: [],
+        cannotStart: stuck && { stepper: full, state: stuck },
+        downServices: [],
+        ...this.#totals(complete),
+      };
     }
+    const downServices = [...(start.change?.downServices ?? [])].map(
+      (index) => full.world.services[index]!.spec,
+    );
     const reduced = this.#options.likelyOnly ? null : this.#reducedStepper(full);
     const limits = this.#limits({ stopAtFirst });
     if (!reduced) {
-      const result = this.#search(full, limits, start.states);
-      return { ways: waysOf(full, result), cannotStart: null, ...this.#totals(result.complete) };
+      const result = this.#search(full, limits, start);
+      return {
+        ways: waysOf(full, result),
+        cannotStart: null,
+        downServices,
+        ...this.#totals(result.complete),
+      };
     }
 
     const result = this.#search(reduced, limits);
     const ways: Way[] = [];
     let { complete } = result;
-    let exact: { stepper: Stepper; result: SearchResult } | null = null;
+    let exact: { stepper: Stepper; result: FoundWays } | null = null;
     for (const way of waysOf(reduced, result)) {
       const repeated = this.repeat(way);
       if (repeated.way || !repeated.complete) {
@@ -95,7 +111,7 @@ export class GroupSearch {
       complete &&= exact.result.complete;
       ways.push(...waysOf(exact.stepper, exact.result, way.property));
     }
-    return { ways, cannotStart: null, ...this.#totals(complete) };
+    return { ways, cannotStart: null, downServices, ...this.#totals(complete) };
   }
 
   /** Looks for the same failure on the full cluster, with the same events in the same order. */
@@ -146,13 +162,16 @@ export class GroupSearch {
     return this.#start(this.#fullStepper(false));
   }
 
-  #search(stepper: Stepper, limits: SearchLimits, initial?: State[]): SearchResult {
-    const start = initial ? { states: initial, complete: true } : this.#start(stepper);
-    const result = new Search(stepper, limits).run(start.states);
+  #search(stepper: Stepper, limits: SearchLimits, start = this.#start(stepper)): FoundWays {
+    const { change } = start;
+    const result = new Search(stepper, {
+      ...limits,
+      ...(change ? { downServices: change.downServices } : {}),
+    }).run(start.states);
     this.states += result.states;
     this.transitions += result.transitions;
     this.#options.allowance.spend(result.states);
-    return { ...result, complete: result.complete && start.complete };
+    return { ...result, complete: result.complete && start.complete, changes: change?.changes ?? null };
   }
 
   #fullStepper(preferredNodes: boolean): Stepper {
@@ -179,14 +198,22 @@ export class GroupSearch {
   }
 }
 
-function waysOf(stepper: Stepper, result: SearchResult, only?: Property): Way[] {
+interface FoundWays extends SearchResult {
+  /** The first steps of all ways, where the search began with a change. */
+  changes: Change[] | null;
+}
+
+function waysOf(stepper: Stepper, result: FoundWays, only?: Property): Way[] {
   return result.violations
     .filter(({ property }) => !only || isSameProperty(property, only))
-    .map(({ property, state, events }) => ({
-      property,
-      events,
-      trace: rebuildTrace(stepper, result, state),
-      stepper,
-      confirmed: true,
-    }));
+    .map(({ property, state, events }) => {
+      const trace = rebuildTrace(stepper, result, state);
+      return {
+        property,
+        events,
+        trace: result.changes ? withChange(trace, result.changes) : trace,
+        stepper,
+        confirmed: true,
+      };
+    });
 }

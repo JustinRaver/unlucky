@@ -77,7 +77,7 @@ function manageReplicas(stepper: Stepper, workload: ModelWorkload): void {
     if (surplus > 0) {
       deletePods(stepper, workload, kind, surplus);
     } else if (surplus < 0 && !workload.createsFreely) {
-      const room = stepper.quotaRoom(current, workload);
+      const room = stepper.quotaRoom(current, workload, revision);
       if (room === 0) continue;
       const count = stepper.isQuotaContested(current, room) ? 1 : -surplus;
       const next = stepper.begin();
@@ -158,7 +158,9 @@ function syncStatefulSetStep(stepper: Stepper, workload: ModelWorkload): void {
     },
   );
   const wanted = actions.create.length;
-  const room = stepper.quotaRoom(current, workload);
+  const room = Math.min(
+    ...[Infinity, ...actions.create.map(({ revision }) => stepper.quotaRoom(current, workload, revision))],
+  );
   // An error while creating a pod ends the pass.
   const remove = room < wanted ? [] : actions.remove;
   if (Math.min(wanted, room) + remove.length === 0) return;

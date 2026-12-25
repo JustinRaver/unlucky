@@ -8,11 +8,13 @@ import type {
   Manifests,
   NodeSpec,
   PodTemplate,
+  PriorityClass,
   Quota,
   Resources,
   Service,
   Toleration,
   Workload,
+  WorkloadKind,
 } from '../manifest/types.ts';
 import { canFillNode, canStarve, type Cluster } from './capacity.ts';
 import type { ModelOptions } from './options.ts';
@@ -26,6 +28,20 @@ export interface PodKind {
   revision: number;
   /** Zero for everything except StatefulSets. */
   ordinal: number;
+  pod: PodClass;
+}
+
+/** What a pod template means for the cluster. */
+export interface PodClass {
+  template: PodTemplate;
+  priority: number;
+  preempts: boolean;
+  requests: Float64Array;
+  scoringRequests: Float64Array;
+  /** Seconds that the pods stay on an unreachable node; `null` for ever. */
+  unreachableSeconds: number | null;
+  /** Why the API server rejects every such pod. */
+  rejection: string | null;
 }
 
 export interface ModelWorkload {
@@ -37,17 +53,9 @@ export interface ModelWorkload {
   autoscaler: Autoscaler | null;
   replicaChoices: number[];
   mostReplicas: number;
-  priority: number;
-  preempts: boolean;
-  requests: Float64Array;
-  scoringRequests: Float64Array;
-  /** Seconds that the pods stay on an unreachable node; `null` for ever. */
-  unreachableSeconds: number | null;
   /** Terminating pods of the other workloads leave the state at once, because nothing can observe them. */
   keepsTerminating: boolean;
   quotas: ModelQuota[];
-  /** Why the API server rejects every pod of this workload. */
-  rejection: string | null;
   /** The API server accepts each of its pods, so it does not matter when a controller creates them. */
   createsFreely: boolean;
 }
@@ -94,6 +102,19 @@ export interface World {
   pools: Pool[];
   /** For each node the pool that it belongs to, or `null`. */
   poolOfNode: (Pool | null)[];
+  before: WorldBefore | null;
+}
+
+/** The cluster that runs when a change is applied. */
+export interface WorldBefore {
+  /** Has the same nodes, and only workloads that the new world has, too. */
+  world: World;
+  /** For each workload of it the index in the new world. */
+  workloads: number[];
+  /** For each service of the new world the index of the old one, or -1. */
+  services: number[];
+  /** For each budget of the new world the index of an old one with the same rules, or -1. */
+  budgets: number[];
 }
 
 export function compileWorld(
@@ -102,10 +123,8 @@ export function compileWorld(
   options: ModelOptions,
   pools: Pool[] = [],
 ): World {
-  const bad = options.events.has('bad-rollout');
-  const revisions = 1 + (options.events.has('rollout') || bad ? options.budget : 0);
-  const priorities = new Map(manifests.priorityClasses.map((entry) => [entry.name, entry]));
-  const defaultPriority = manifests.priorityClasses.find((entry) => entry.globalDefault);
+  const before = manifests.before ? compileBefore(manifests, manifests.before, nodes, options, pools) : null;
+  const revisions = countRevisions(manifests, options);
   const resourceNames = collectResources(manifests.workloads);
 
   const kinds: PodKind[] = [];
@@ -118,13 +137,25 @@ export function compileWorld(
           entry.targetName === spec.name,
       ) ?? null;
     const replicaChoices = initialReplicas(spec, autoscaler);
-    const mostReplicas = Math.max(...replicaChoices, spec.replicas, spec.scaledTo ?? 0);
+    const old = before?.world.workloads[before.workloads.indexOf(index)];
+    const mostReplicas = Math.max(
+      ...replicaChoices,
+      spec.replicas,
+      spec.scaledTo ?? 0,
+      old?.mostReplicas ?? 0,
+    );
     const ordinals = spec.kind === 'StatefulSet' ? Math.max(1, mostReplicas) : 1;
     const firstKind = kinds.length;
+    const newest = classOf(spec, spec.template, manifests, resourceNames);
+    const oldest = spec.oldTemplate
+      ? classOf(spec, spec.oldTemplate, manifests.before ?? manifests, resourceNames)
+      : newest;
     for (let revision = 0; revision < revisions; revision++) {
-      for (let ordinal = 0; ordinal < ordinals; ordinal++) kinds.push({ workload: index, revision, ordinal });
+      const pod = revision === 0 ? oldest : newest;
+      for (let ordinal = 0; ordinal < ordinals; ordinal++) {
+        kinds.push({ workload: index, revision, ordinal, pod });
+      }
     }
-    const { priority, preempts } = resolvePriority(spec, priorities, defaultPriority);
     return {
       spec,
       index,
@@ -133,14 +164,8 @@ export function compileWorld(
       autoscaler,
       replicaChoices,
       mostReplicas,
-      priority,
-      preempts,
-      requests: toVector(spec.template.requests, resourceNames),
-      scoringRequests: toVector(spec.template.scoringRequests, resourceNames),
-      unreachableSeconds: unreachableSeconds(spec),
       keepsTerminating: false,
       quotas: [],
-      rejection: spec.template.rejection,
       createsFreely: true,
     };
   });
@@ -154,7 +179,7 @@ export function compileWorld(
     kinds.map((kind, index) => ({
       namespace: namespaceOf(index),
       labels: labels[index]!,
-      template: schedulingTemplate(workloads[kind.workload]!.spec, kind.revision),
+      template: schedulingTemplate(workloads[kind.workload]!.spec, kind.pod.template),
       group: spreadGroup(workloads[kind.workload]!, kind),
     })),
     nodes,
@@ -176,7 +201,11 @@ export function compileWorld(
   const zoneOfNode = zoneIndexes(nodes, pools);
   const cluster: Cluster = {
     workloads,
-    rules: workloads.map(({ firstKind }) => rules[firstKind]!),
+    templates: workloads.flatMap((workload) => {
+      const first = workload.firstKind;
+      const own = workload.spec.oldTemplate ? [first, first + workload.ordinals] : [first];
+      return own.map((kind) => ({ workload, rules: rules[kind]!, pod: kinds[kind]!.pod }));
+    }),
     nodes: nodes.length,
     largestZone: Math.max(...countEach(zoneOfNode)),
     room,
@@ -186,9 +215,11 @@ export function compileWorld(
   const contention = canFillNode(cluster);
   for (const workload of workloads) {
     workload.quotas = quotas.filter((quota) => quota.spec.namespace === workload.spec.namespace);
-    workload.rejection ??= missingRequest(workload);
-    workload.createsFreely = workload.quotas.length === 0 && workload.rejection === null;
     const own = kinds.map((_, kind) => kind).filter((kind) => kinds[kind]!.workload === workload.index);
+    const classes = own.map((kind) => kinds[kind]!.pod);
+    for (const pod of classes) pod.rejection ??= missingRequest(workload.quotas, pod.template);
+    workload.createsFreely =
+      workload.quotas.length === 0 && classes.every(({ rejection }) => rejection === null);
     workload.keepsTerminating =
       contention ||
       workload.quotas.length > 0 ||
@@ -202,6 +233,15 @@ export function compileWorld(
       );
   }
 
+  const symmetry = findSymmetry(
+    nodes,
+    rules,
+    room,
+    resourceNames.length,
+    new Set(pools.map((pool) => pool.holder)),
+  );
+  // Nodes that the new rules tell apart are not the same before the change either.
+  if (before) before.world.symmetry = symmetry;
   return {
     options,
     nodes,
@@ -229,17 +269,80 @@ export function compileWorld(
       contention ||
       rules.some((rule) => rule.repelledBy.length + rule.attractedTo.length + rule.hardSpread.length > 0),
     revisions,
-    symmetry: findSymmetry(
-      nodes,
-      rules,
-      room,
-      resourceNames.length,
-      new Set(pools.map((pool) => pool.holder)),
-    ),
+    symmetry,
     pools,
     poolOfNode: nodes.map(
       (_, node) => pools.find((pool) => pool.holder === node || pool.members.includes(node)) ?? null,
     ),
+    before,
+  };
+}
+
+/** With a change the first revision stays the old one for ever, so the new manifests get one of their own. */
+function countRevisions({ workloads }: Manifests, { events, budget }: ModelOptions): number {
+  const rollouts = events.has('rollout') || events.has('bad-rollout') ? budget : 0;
+  return 1 + rollouts + Number(workloads.some(({ oldTemplate }) => oldTemplate));
+}
+
+function compileBefore(
+  { workloads, services, budgets }: Manifests,
+  old: Manifests,
+  nodes: NodeSpec[],
+  options: ModelOptions,
+  pools: Pool[],
+): WorldBefore {
+  const indexOf = ({ kind, namespace, name }: Workload) =>
+    workloads.findIndex(
+      (own) => (own.deletedKind ?? own.kind) === kind && own.namespace === namespace && own.name === name,
+    );
+  const known = old.workloads.filter((workload) => indexOf(workload) >= 0);
+  const oldServices = services.map(
+    (own) =>
+      old.services.find((other) => other.standsFor === own.standsFor && isSameName(own, other)) ??
+      (own.standsFor ? own : null),
+  );
+  const existing = oldServices.filter((service) => service !== null);
+  return {
+    world: compileWorld(
+      { ...old, workloads: known, services: existing },
+      nodes,
+      { ...options, events: new Set() },
+      pools,
+    ),
+    workloads: known.map(indexOf),
+    services: oldServices.map((service) => (service ? existing.indexOf(service) : -1)),
+    budgets: budgets.map((own) =>
+      old.budgets.findIndex((other) => isSameName(own, other) && sameRules(own) === sameRules(other)),
+    ),
+  };
+}
+
+function isSameName(a: { namespace: string; name: string }, b: { namespace: string; name: string }): boolean {
+  return a.namespace === b.namespace && a.name === b.name;
+}
+
+function sameRules({
+  selector,
+  minAvailable,
+  maxUnavailable,
+  alwaysAllowUnhealthy,
+}: DisruptionBudget): string {
+  return JSON.stringify([selector, minAvailable, maxUnavailable, alwaysAllowUnhealthy]);
+}
+
+function classOf(
+  { kind, title }: Workload,
+  template: PodTemplate,
+  { priorityClasses }: Manifests,
+  resourceNames: string[],
+): PodClass {
+  return {
+    template,
+    ...resolvePriority(`${kind}/${title}`, template, priorityClasses),
+    requests: toVector(template.requests, resourceNames),
+    scoringRequests: toVector(template.scoringRequests, resourceNames),
+    unreachableSeconds: unreachableSeconds(kind, template),
+    rejection: template.rejection,
   };
 }
 
@@ -276,11 +379,7 @@ const DAEMON_TOLERATIONS: Toleration[] = [
   seconds: null,
 }));
 
-function schedulingTemplate(
-  { kind, template: newest, oldTemplate }: Workload,
-  revision: number,
-): PodTemplate {
-  const template = revision === 0 && oldTemplate ? oldTemplate : newest;
+function schedulingTemplate({ kind }: Workload, template: PodTemplate): PodTemplate {
   if (kind !== 'DaemonSet') return template;
   return { ...template, tolerations: [...template.tolerations, ...DAEMON_TOLERATIONS] };
 }
@@ -291,8 +390,8 @@ function spreadGroup({ spec, index }: ModelWorkload, { revision }: PodKind): str
   return spec.kind === 'Deployment' ? `${index}/${revision}` : String(index);
 }
 
-function podLabels(spec: Workload, { revision, ordinal }: PodKind): Labels {
-  const { labels } = spec.template;
+function podLabels(spec: Workload, { revision, ordinal, pod }: PodKind): Labels {
+  const { labels } = pod.template;
   switch (spec.kind) {
     case 'Deployment':
       return { ...labels, 'pod-template-hash': `revision-${revision}` };
@@ -317,22 +416,23 @@ function initialReplicas(spec: Workload, autoscaler: Autoscaler | null): number[
 }
 
 function resolvePriority(
-  spec: Workload,
-  classes: Map<string, { value: number; preemptionPolicy: string }>,
-  fallback: { value: number; preemptionPolicy: string } | undefined,
+  owner: string,
+  { priorityClassName, priority, preemptionPolicy }: PodTemplate,
+  classes: PriorityClass[],
 ): { priority: number; preempts: boolean } {
-  const { priorityClassName, priority, preemptionPolicy } = spec.template;
   const system = { 'system-cluster-critical': 2_000_000_000, 'system-node-critical': 2_000_001_000 };
-  let found = fallback;
+  let found: { value: number; preemptionPolicy: string } | undefined = classes.find(
+    ({ globalDefault }) => globalDefault,
+  );
   if (priorityClassName !== null) {
     const builtIn = (system as Record<string, number>)[priorityClassName];
     found =
       builtIn === undefined
-        ? classes.get(priorityClassName)
+        ? classes.findLast(({ name }) => name === priorityClassName)
         : { value: builtIn, preemptionPolicy: 'PreemptLowerPriority' };
     if (!found && priority === null) {
       throw new InputError(
-        `${spec.kind}/${spec.title}: there is no PriorityClass "${priorityClassName}"; add it to the manifests`,
+        `${owner}: there is no PriorityClass "${priorityClassName}"; add it to the manifests`,
       );
     }
   }
@@ -347,7 +447,7 @@ function resolvePriority(
  * The first toleration that matches counts, not the shortest:
  * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/core/v1/helper/helpers.go GetMatchingTolerations
  */
-function unreachableSeconds({ kind, template }: Workload): number | null {
+function unreachableSeconds(kind: WorkloadKind, template: PodTemplate): number | null {
   if (kind === 'DaemonSet') return null;
   const taint = { key: 'node.kubernetes.io/unreachable', value: '', effect: 'NoExecute' };
   const first = template.tolerations.find((toleration) => matchesTaint(toleration, taint));
@@ -355,9 +455,10 @@ function unreachableSeconds({ kind, template }: Workload): number | null {
 }
 
 function collectResources(workloads: Workload[]): string[] {
-  const names = new Set(['pods', 'cpu', 'memory']);
-  for (const { template } of workloads) for (const name of Object.keys(template.requests)) names.add(name);
-  return [...names];
+  const templates = workloads.flatMap(({ template, oldTemplate }) => [template, oldTemplate ?? template]);
+  return [
+    ...new Set(['pods', 'cpu', 'memory', ...templates.flatMap(({ requests }) => Object.keys(requests))]),
+  ];
 }
 
 function toVector(requests: Resources, names: string[]): Float64Array {
@@ -375,11 +476,11 @@ const CORE = new Set(['pods', 'cpu', 'memory', 'ephemeral-storage']);
  * Each container has to name the resources that a quota limits, init containers too, and zero is an answer:
  * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/quota/v1/evaluator/core/pods.go Constraints
  */
-function missingRequest({ quotas, spec }: ModelWorkload): string | null {
+function missingRequest(quotas: ModelQuota[], { containers }: PodTemplate): string | null {
   const misses = ({ requests }: ContainerResources, name: string) => !(name in requests);
   for (const quota of quotas) {
     for (const name of ['cpu', 'memory']) {
-      const container = spec.template.containers.find((own) => misses(own, name));
+      const container = containers.find((own) => misses(own, name));
       if (!(name in quota.spec.hard) || !container) continue;
       return `ResourceQuota/${quota.spec.title} limits ${name}, but the container ${container.name} does not request any`;
     }

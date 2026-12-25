@@ -4,7 +4,7 @@ import type { Stepper } from '../model/stepper.ts';
 
 /** With `nodeName` a pod has its node from the first moment on; only the model shows it waiting before. */
 export function isBoundAtBirth(stepper: Stepper, pod: number): boolean {
-  return stepper.workloadOf(pod).spec.template.nodeName !== null;
+  return stepper.classOf(pod).template.nodeName !== null;
 }
 
 /**

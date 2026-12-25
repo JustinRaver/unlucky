@@ -172,7 +172,7 @@ function evictByTaint(stepper: Stepper, node: number): void {
     const pod = current.pods[i]!;
     const phase = codec.phase(pod);
     if (codec.node(pod) !== node || phase === Phase.Terminating || phase === Phase.Unscheduled) continue;
-    const seconds = stepper.workloadOf(pod).unreachableSeconds;
+    const seconds = stepper.classOf(pod).unreachableSeconds;
     if (seconds === null) continue;
     leaving.push({ pod, seconds });
     shortest = Math.min(shortest, seconds);

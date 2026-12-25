@@ -1,7 +1,8 @@
 import { InputError } from '../manifest/errors.ts';
 import { relaxNodeRules } from '../manifest/invented.ts';
 import { matches } from '../manifest/selector.ts';
-import type { FieldNote, Manifests, NodeSpec, Service, Workload } from '../manifest/types.ts';
+import type { FieldNote, Manifests, NodeSpec, PodTemplate, Service, Workload } from '../manifest/types.ts';
+import { applyOver } from './change.ts';
 import type { ModelOptions } from '../model/options.ts';
 
 export interface Scope {
@@ -12,7 +13,8 @@ export interface Scope {
 
 /** Decides what the search checks. */
 export function chooseScope(input: Manifests, nodes: NodeSpec[], options: ModelOptions): Scope {
-  const { manifests, notes: relaxed } = relaxNodeRules(input, nodes);
+  const { manifests: wanted, notes: relaxed } = relaxNodeRules(input, nodes);
+  const manifests = input.before ? applyOver(relaxNodeRules(input.before, nodes).manifests, wanted) : wanted;
   const notes = [...manifests.notes, ...relaxed];
   const services: Service[] = [];
   const served = new Set<Workload>();
@@ -92,10 +94,13 @@ export function without(manifests: Manifests, workload: Workload): Manifests {
   return { ...manifests, workloads, services };
 }
 
-function selects({ namespace, selector }: Service, { namespace: other, template }: Workload): boolean {
-  return (
-    namespace === other && Object.entries(selector).every(([key, value]) => template.labels[key] === value)
-  );
+function selects(
+  { namespace, selector }: Service,
+  { namespace: other, template, oldTemplate = template }: Workload,
+): boolean {
+  const isSelected = ({ labels }: PodTemplate) =>
+    Object.entries(selector).every(([key, value]) => labels[key] === value);
+  return namespace === other && (isSelected(template) || isSelected(oldTemplate));
 }
 
 function isActive({ kind, replicas }: Workload): boolean {

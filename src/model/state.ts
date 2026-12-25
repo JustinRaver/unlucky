@@ -214,7 +214,9 @@ export class Codec {
     for (const workload of workloads) {
       const at = this.offset(workload);
       const target = state.head[at + Word.Target]!;
-      let used = (1 << target) | (1 << state.head[at + Word.Current]!);
+      // The oldest revision keeps its number when it has a template of its own.
+      const oldest = workload.spec.oldTemplate ? 1 : 0;
+      let used = oldest | (1 << target) | (1 << state.head[at + Word.Current]!);
       const broken = state.head[at + Word.Broken]!;
       if (broken & (1 << target)) used |= 1 << goodRevisionBefore(broken, target);
       for (let revision = 0; revision < revisions; revision++) {

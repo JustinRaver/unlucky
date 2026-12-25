@@ -30,7 +30,7 @@ export function noteOldStatuses(manifests: Manifests, nodes: NodeSpec[], options
 
 /** A quota without room for all pods when every workload has its largest size. */
 function findShortQuota(
-  { workloads, quotas, resourceNames, rules }: World,
+  { workloads, kinds: podKinds, quotas, resourceNames, rules }: World,
   workload: ModelWorkload,
 ): string | null {
   const mostPods = ({ spec, firstKind, mostReplicas }: ModelWorkload) =>
@@ -41,9 +41,10 @@ function findShortQuota(
     ({ kinds, spec: { hard } }) =>
       kinds[workload.firstKind] === 1 &&
       resourceNames.some((name, resource) => {
-        if (hard[name] === undefined || workload.requests[resource] === 0) return false;
+        const requestOf = ({ firstKind }: ModelWorkload) => podKinds[firstKind]!.pod.requests[resource]!;
+        if (hard[name] === undefined || requestOf(workload) === 0) return false;
         const counted = workloads.filter(({ firstKind }) => kinds[firstKind] === 1);
-        return counted.reduce((sum, own) => sum + own.requests[resource]! * mostPods(own), 0) > hard[name];
+        return counted.reduce((sum, own) => sum + requestOf(own) * mostPods(own), 0) > hard[name];
       }),
   );
   return short?.spec.name ?? null;

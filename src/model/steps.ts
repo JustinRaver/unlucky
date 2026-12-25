@@ -33,6 +33,9 @@ export const Step = {
   TaintEviction: 24,
   NodeBack: 25,
   AutoscalerRestores: 26,
+
+  /** The new manifests replace the old ones: always the first step of a search that begins with a change. */
+  Apply: 27,
 } as const;
 export type Step = (typeof Step)[keyof typeof Step];
 

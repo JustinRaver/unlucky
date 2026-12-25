@@ -4,7 +4,7 @@ import { readyEndpoints } from '../model/goals.ts';
 import { NodeFlag, Phase, type State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
-import { allowedSize, type ModelService, type ModelWorkload } from '../model/world.ts';
+import { allowedSize, kindOf, type ModelService, type ModelWorkload } from '../model/world.ts';
 import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
@@ -380,9 +380,12 @@ export class Replay {
   async #endWait(node: string, seconds: number): Promise<void> {
     const everything = await this.#driver.untilQuiet();
     const observed = observe(everything, this.#namespaces);
-    const leaving = this.#stepper.world.workloads
-      .filter(({ unreachableSeconds }) => unreachableSeconds === seconds)
-      .flatMap((workload) => this.#podsOf(workload, observed));
+    const leaving = this.#stepper.world.workloads.flatMap((workload) =>
+      this.#podsOf(workload, observed).filter((pod) => {
+        const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
+        return this.#stepper.world.kinds[kindOf(workload, revision)]!.pod.unreachableSeconds === seconds;
+      }),
+    );
     await Promise.all(podsOn(node, leaving).map((pod) => this.#driver.tolerateFor(pod, 1)));
     await this.#driver.renewTaint(node);
   }

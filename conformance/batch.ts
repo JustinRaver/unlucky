@@ -213,15 +213,20 @@ class Running {
   }
 
   #exceedsQuota({ pods }: Everything): boolean {
-    const { quotas, workloads, resourceNames } = this.world;
+    const { quotas, kinds, resourceNames } = this.world;
     return quotas.some(({ spec: { namespace, hard } }) =>
       resourceNames.some((name, resource) => {
         const living = pods.filter(
           ({ metadata }) => metadata.namespace === namespace && !metadata.deletionTimestamp,
         );
         const used = living.reduce((sum, { metadata }) => {
-          const owner = workloads.find(({ spec }) => spec.name === metadata.labels?.app);
-          return sum + (owner?.requests[resource] ?? 0);
+          const revision = Number(metadata.annotations?.[MARK.revision] ?? 0);
+          const own = kinds.find(
+            (kind) =>
+              this.world.workloads[kind.workload]!.spec.name === metadata.labels?.app &&
+              kind.revision === revision,
+          );
+          return sum + (own?.pod.requests[resource] ?? 0);
         }, 0);
         return used > (hard[name] ?? Infinity);
       }),

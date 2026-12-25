@@ -6,7 +6,7 @@ import { preferredNodes } from '../model/scoring.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isEvent, Step, STEP_NAMES } from '../model/steps.ts';
-import type { ModelBudget, ModelService, ModelWorkload } from '../model/world.ts';
+import { kindOf, type ModelBudget, type ModelService, type ModelWorkload } from '../model/world.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { StoryStep } from './types.ts';
 import { durationOf, openWindow } from './windows.ts';
@@ -27,7 +27,7 @@ const AFTER_DRAIN = {
 };
 
 /** Steps that a report gives a number. */
-export const isNumbered = isEvent;
+export const isNumbered = (step: Step): boolean => isEvent(step) || step === Step.Apply;
 
 /** How many pods of a service are ready, and how many its workloads want. */
 export interface Readiness {
@@ -47,7 +47,7 @@ export class Narrator {
   tell(before: State, step: TraceStep): StoryStep {
     return {
       step: STEP_NAMES[step.step],
-      event: isEvent(step.step),
+      event: isNumbered(step.step),
       text: `${this.#sentence(before, step)}${isEvent(step.step) ? this.#window(before) : ''}`,
       effects: this.#effects(before, step.after),
     };
@@ -63,7 +63,7 @@ export class Narrator {
   }
 
   workloadName({ spec }: ModelWorkload): string {
-    return `${spec.kind}/${spec.title}`;
+    return `${spec.deletedKind ?? spec.kind}/${spec.title}`;
   }
 
   /** `db-1` for a pod of a StatefulSet, `a pod of web` for the others; with the version when it matters. */
@@ -72,7 +72,7 @@ export class Narrator {
     const kind = world.kinds[codec.kind(pod)]!;
     const { spec } = world.workloads[kind.workload]!;
     if (spec.kind === 'StatefulSet') return `${spec.title}-${kind.ordinal}`;
-    if (spec.kind === 'Pod') return `pod ${spec.title}`;
+    if (spec.kind === 'Pod' && !spec.deletedKind) return `pod ${spec.title}`;
     const target = state.head[codec.offset(world.workloads[kind.workload]!) + Word.Target]!;
     return target === 0 && kind.revision === 0
       ? `a pod of ${spec.title}`
@@ -104,7 +104,8 @@ export class Narrator {
   wantedReplicas(state: State, workload: ModelWorkload): number {
     if (workload.spec.kind === 'DaemonSet') {
       const { world, codec } = this.#stepper;
-      return world.rules[workload.firstKind]!.allowedNodes.filter(
+      const target = state.head[codec.offset(workload) + Word.Target]!;
+      return world.rules[kindOf(workload, target)]!.allowedNodes.filter(
         (allowed, node) => allowed === 1 && !(state.head[codec.layout.node + node]! & NodeFlag.Gone),
       ).length;
     }
@@ -117,6 +118,8 @@ export class Narrator {
     const pod = () => this.podName(before, subject);
     const onNode = () => this.nodeName(codec.node(subject));
     switch (step) {
+      case Step.Apply:
+        return `you apply the new manifests${this.#changes(before, after)}`;
       case Step.Rollout:
         return `you deploy version ${detail + 1} of ${workload()}${this.#resetReplicas(before, after, subject)}`;
       case Step.BadRollout:
@@ -170,6 +173,26 @@ export class Narrator {
       case Step.NodeBack:
         return `${listOf(this.#changedNodes(before, after, NodeFlag.Down))} comes back`;
     }
+  }
+
+  #changes(before: State, after: State): string {
+    const { workloads, before: old } = this.#stepper.world;
+    const changes = workloads.flatMap((workload) => {
+      const name = this.workloadName(workload);
+      if (workload.spec.deletedKind) return `without ${name}`;
+      if (!old!.workloads.includes(workload.index)) return `with ${name}, which is new`;
+      const from = this.wantedReplicas(before, workload);
+      const to = this.wantedReplicas(after, workload);
+      const isNew = after.head[this.#stepper.offset(workload) + Word.Target]! > 0;
+      const isDefault = to !== from && !workload.spec.replicasInManifest;
+      const size =
+        workload.spec.kind === 'DaemonSet' || from === to
+          ? ''
+          : ` with ${count(to, 'replica')} instead of ${from}`;
+      const reason = isDefault ? ', because the field replicas is gone and the default is 1' : '';
+      return isNew || size ? `${isNew ? 'version 2 of ' : ''}${name}${size}${reason}` : [];
+    });
+    return changes.length > 0 ? `: ${listOf(changes)}` : '';
   }
 
   #resetReplicas(before: State, after: State, subject: number): string {

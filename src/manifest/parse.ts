@@ -316,6 +316,12 @@ function parseWorkload(
     replicas: bare ? 1 : asCount(spec.replicas, 1, `${at}.replicas`),
     replicasInManifest: spec.replicas !== undefined && spec.replicas !== null,
     template: pod,
+    written: {
+      template: sortedText(bare ? spec : (spec.template ?? null)),
+      fixed: Object.fromEntries(
+        (FIXED_FIELDS[kind] ?? []).map((field) => [field, sortedText(spec[field] ?? null)]),
+      ),
+    },
     selectorLabels: asStringMap(asRecord(spec.selector, `${at}.selector`).matchLabels, `${at}.matchLabels`),
     minReadySeconds: asCount(spec.minReadySeconds, 0, `${at}.minReadySeconds`),
     strategy:
@@ -361,4 +367,20 @@ function rejectDuplicates(manifests: Manifests): void {
     if (seen.has(key)) throw new InputError(`${key} exists two times: ${seen.get(key)} and ${place}`);
     seen.set(key, place);
   }
+}
+
+/** The API server refuses to change these; `podManagementPolicy` has a default, so its value is compared. */
+const FIXED_FIELDS: Partial<Record<WorkloadKind, string[]>> = {
+  Deployment: ['selector'],
+  ReplicaSet: ['selector'],
+  DaemonSet: ['selector'],
+  StatefulSet: ['selector', 'serviceName', 'volumeClaimTemplates'],
+};
+
+function sortedText(value: Json): string {
+  return JSON.stringify(value, (_, part: Json) =>
+    part && typeof part === 'object' && !Array.isArray(part)
+      ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : part,
+  );
 }

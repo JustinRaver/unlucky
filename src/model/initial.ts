@@ -1,10 +1,11 @@
+import { applyChange, type AppliedChange } from './change.ts';
 import { NodeFlag, Phase, type State, Word } from './state.ts';
 import type { Stepper } from './stepper.ts';
 import { Step } from './steps.ts';
 import { kindOf } from './world.ts';
 
 export interface InitialStates {
-  /** Canonical states in which every pod runs and is ready. */
+  /** States in which every pod runs and is ready; canonical, unless a change leads to them. */
   states: State[];
   /**
    * When no state is ready: one from which the scheduler gets no further, in which as many workloads as possible, in
@@ -13,6 +14,8 @@ export interface InitialStates {
   stuck: State | null;
   /** False when `mayContinue` ended the enumeration. */
   complete: boolean;
+  /** Set when a change leads to these states; then not every pod runs in them. */
+  change?: AppliedChange;
 }
 
 /**
@@ -23,20 +26,45 @@ export function initialStates(
   stepper: Stepper,
   mayContinue: (states: number) => boolean = () => true,
 ): InitialStates {
+  const { before } = stepper.world;
+  if (!before) {
+    const { states, waiting, complete } = placeAll(stepper, mayContinue);
+    return { states, stuck: states.length === 0 ? furthest(stepper, waiting) : null, complete };
+  }
+  const change = applyChange(stepper, before, mayContinue);
+  const states = new Map(change.changes.map(({ after }) => [keyOf(after), after]));
+  return { states: [...states.values()], stuck: null, complete: change.complete, change };
+}
+
+/** Like a cluster that runs already: when no placement has room for all pods, some of them wait. */
+export function settledStates(
+  stepper: Stepper,
+  mayContinue: (states: number) => boolean,
+): Pick<InitialStates, 'states' | 'complete'> {
+  const { states, waiting, complete } = placeAll(stepper, mayContinue);
+  return { states: states.length > 0 ? states : waiting, complete };
+}
+
+/** `waiting` has the states in which the scheduler gets no further. */
+function placeAll(stepper: Stepper, mayContinue: (states: number) => boolean) {
   const ready = new Map<string, State>();
-  let stuck: State | null = null;
+  const waiting = new Map<string, State>();
   let visited = 0;
   const goOn = () => mayContinue(++visited);
   for (const replicas of combinations(stepper.world.workloads.map((workload) => workload.replicaChoices))) {
     const outcome = place(stepper, emptyCluster(stepper, replicas), goOn);
-    if (!outcome.complete) return { states: [...ready.values()], stuck: null, complete: false };
-    for (const state of outcome.placed) {
-      finishStart(stepper, state);
-      ready.set(keyOf(state), state);
+    if (!outcome.complete) return { states: [...ready.values()], waiting: [], complete: false };
+    for (const [states, known] of [
+      [outcome.placed, ready],
+      [outcome.waiting, waiting],
+    ] as const) {
+      for (const state of states) {
+        finishStart(stepper, state);
+        known.set(keyOf(state), state);
+      }
     }
-    stuck = furthest(stepper, stuck, outcome.stuck);
   }
-  return { states: [...ready.values()], stuck: ready.size === 0 ? stuck : null, complete: true };
+  return { states: [...ready.values()], waiting: [...waiting.values()], complete: true };
 }
 
 /** One after the other, because a few autoscalers with wide limits already have millions. */
@@ -76,13 +104,13 @@ function place(
   stepper: Stepper,
   start: State,
   mayContinue: () => boolean,
-): { placed: State[]; stuck: State | null; complete: boolean } {
+): { placed: State[]; waiting: State[]; complete: boolean } {
   const { codec, current } = stepper;
   const { filter } = stepper;
   const seen = new Set<string>();
   const queue = [start];
   const placed: State[] = [];
-  let stuck: State | null = null;
+  const waiting: State[] = [];
   let complete = true;
   for (let state = queue.pop(); state; state = queue.pop()) {
     if (!mayContinue()) {
@@ -105,11 +133,10 @@ function place(
       queue.push(next);
     });
     if (moves > 0) continue;
-    if (isComplete(stepper, state)) placed.push(state);
-    else stuck = furthest(stepper, stuck, state);
+    (isComplete(stepper, state) ? placed : waiting).push(state);
   }
   stepper.filter = filter;
-  return { placed, stuck, complete };
+  return { placed, waiting, complete };
 }
 
 function isComplete(stepper: Stepper, state: State): boolean {
@@ -131,16 +158,16 @@ export function firstWaiting({ codec, world }: Stepper, state: State): number {
   });
 }
 
-function furthest(stepper: Stepper, known: State | null, state: State | null): State | null {
-  if (!known || !state) return known ?? state;
-  return firstWaiting(stepper, state) > firstWaiting(stepper, known) ? state : known;
+function furthest(stepper: Stepper, states: State[]): State | null {
+  const progress = states.map((state) => firstWaiting(stepper, state));
+  return states[progress.indexOf(Math.max(...progress))] ?? null;
 }
 
 function finishStart(stepper: Stepper, state: State): void {
   const { codec } = stepper;
   for (let i = 0; i < state.count; i++) {
     const pod = state.pods[i]!;
-    state.pods[i] = codec.withPhase(pod, Phase.Available);
+    if (codec.phase(pod) !== Phase.Unscheduled) state.pods[i] = codec.withPhase(pod, Phase.Available);
   }
   stepper.settle(state);
   codec.canonicalize(state);

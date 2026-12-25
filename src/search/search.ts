@@ -32,6 +32,8 @@ export interface SearchLimits {
   stopAtFirst: boolean;
   /** Allow only these events, in this order. */
   script?: Step[];
+  /** Services that are down already, so that nothing can take them down. */
+  downServices?: ReadonlySet<number>;
   /** Look for this property only, and stop after the layer that violates it. */
   target?: Property;
 }
@@ -90,10 +92,13 @@ export class Search {
     this.#store = new StateStore(stepper.codec.layout.length, stepper.codec.maxWord);
     this.#goalCount = 1 + stepper.world.workloads.length;
     this.#goals = new Uint8Array(1024 * this.#goalCount);
-    const { target } = limits;
-    this.#openServices = new Set(
-      target ? (target.kind === 'outage' ? [target.service] : []) : stepper.world.services.keys(),
-    );
+    const { target, downServices } = limits;
+    const wanted = target
+      ? target.kind === 'outage'
+        ? [target.service]
+        : []
+      : [...stepper.world.services.keys()];
+    this.#openServices = new Set(wanted.filter((service) => !downServices?.has(service)));
   }
 
   run(initial: State[]): SearchResult {

@@ -59,7 +59,7 @@ function rollouts(stepper: Stepper, broken: boolean): void {
   }
 }
 
-function setTarget(state: State, at: number, workload: ModelWorkload, revision: number): void {
+export function setTarget(state: State, at: number, workload: ModelWorkload, revision: number): void {
   state.head[at + Word.Target] = revision;
   // Only the ordinals below a partition ever ask for the previous revision of a StatefulSet.
   if (workload.spec.partition === 0) state.head[at + Word.Current] = revision;

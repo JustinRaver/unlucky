@@ -23,15 +23,14 @@ export function planPreemption(
   disruptionsAllowed: (budget: number) => number,
 ): PreemptionPlan[] {
   const kind = codec.kind(pod);
-  const own = world.workloads[world.kinds[kind]!.workload]!;
+  const { pod: own, workload } = world.kinds[kind]!;
   if (!own.preempts) return [];
-  const priorityOf = (index: number) =>
-    world.workloads[world.kinds[codec.kind(state.pods[index]!)]!.workload]!.priority;
+  const priorityOf = (index: number) => world.kinds[codec.kind(state.pods[index]!)]!.pod.priority;
 
   const nominated = codec.node(pod);
   if (nominated >= 0 && waitsForVictims(codec, state, nominated, priorityOf, own.priority)) return [];
 
-  const isPinned = own.spec.kind === 'DaemonSet';
+  const isPinned = world.workloads[workload]!.spec.kind === 'DaemonSet';
   const plans: PreemptionPlan[] = [];
   for (let node = 0; node < world.nodes.length; node++) {
     if (isPinned && node !== nominated) continue;

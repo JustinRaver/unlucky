@@ -121,12 +121,12 @@ export function withEarlyQuota(world: World, starts: State[], maxStates: number)
 }
 
 class EarlyQuota extends Stepper {
-  override quotaRoom(state: State, workload: ModelWorkload): number {
+  override quotaRoom(state: State, workload: ModelWorkload, revision?: number): number {
     const left = copyOf(state);
     for (let i = left.count - 1; i >= 0; i--) {
       if (this.codec.phase(left.pods[i]!) === Phase.Terminating) left.removeAt(i);
     }
-    return super.quotaRoom(left, workload);
+    return super.quotaRoom(left, workload, revision);
   }
 }
 

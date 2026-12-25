@@ -68,7 +68,7 @@ export function preferredNodes(
 /** noderesources/least_allocated.go and balanced_allocation.go, for cpu and memory */
 function roomScores(world: World, kind: number, node: number, placed: Placed[]) {
   const size = world.resourceNames.length;
-  const own = world.workloads[world.kinds[kind]!.workload]!;
+  const own = world.kinds[kind]!.pod;
   const before: number[] = [];
   const after: number[] = [];
   let least = 0;
@@ -81,7 +81,7 @@ function roomScores(world: World, kind: number, node: number, placed: Placed[]) 
     let exact = 0;
     for (const pod of placed) {
       if (pod.node !== node) continue;
-      const other = world.workloads[world.kinds[pod.kind]!.workload]!;
+      const other = world.kinds[pod.kind]!.pod;
       scoring += other.scoringRequests[r]!;
       exact += other.requests[r]!;
     }

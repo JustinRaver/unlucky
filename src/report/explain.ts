@@ -136,7 +136,27 @@ export class Explainer {
   /** What the pods of a service that are not ready wait for at the end of a trace. */
   whyServiceIsDown({ start, steps }: Trace, service: ModelService): string[] {
     const end = steps.at(-1)?.after ?? start;
-    return this.whyPodsWait(end, (kind) => service.kinds[kind] === 1, steps);
+    return [
+      ...this.whyPodsWait(end, (kind) => service.kinds[kind] === 1, steps),
+      ...this.#unselectedVersions(end, service),
+    ];
+  }
+
+  /** A change of the labels or of the selector can leave out a version whose pods run. */
+  #unselectedVersions(state: State, { spec, kinds }: ModelService): string[] {
+    const { world, codec } = this.#stepper;
+    const reasons: string[] = [];
+    this.#eachGroup(state, (pod) => {
+      const kind = codec.kind(pod);
+      const { workload, revision } = world.kinds[kind]!;
+      const isKnown = world.kinds.some((other, index) => other.workload === workload && kinds[index] === 1);
+      if (kinds[kind] === 1 || !isKnown || codec.phase(pod) < Phase.Ready) return;
+      if (codec.phase(pod) === Phase.Terminating) return;
+      reasons.push(
+        `Service/${spec.title} does not select the pods of version ${revision + 1} of ${this.#ownerOf(pod)}, which run.`,
+      );
+    });
+    return [...new Set(reasons)];
   }
 
   /** For pods without a node: what every node says. After `steps` this is only a moment, so they give the time. */
@@ -180,7 +200,7 @@ export class Explainer {
     const isOwn = (other: number) => this.#stepper.workloadOf(other) === this.#stepper.workloadOf(pod);
     const events = steps.filter(({ step }) => isNumbered(step)).length;
     const evicted = steps.filter(({ step, subject }) => step === Step.Evict && isOwn(subject)).length;
-    const deployed = steps.some(({ step, subject }) => step === Step.Rollout && isOwn(subject));
+    const deployed = steps.some(({ step }) => step === Step.Rollout || step === Step.Apply);
     const when = events === 0 ? 'At the start' : `After step ${events}`;
     const owner = this.#ownerOf(pod);
     if (amount > 1) return `${when} ${count(amount, 'new pod')} of ${owner} still wait`;
@@ -219,7 +239,7 @@ export class Explainer {
       return `is refused by the required anti-affinity against ${this.#opponent(state, pod, node)}`;
     }
     const { world, codec } = this.#stepper;
-    const { template } = this.#stepper.workloadOf(pod).spec;
+    const { template } = this.#stepper.classOf(pod);
     const { labels, taints, name } = world.nodes[node]!;
     if (answer === Refusal.NodeRule) {
       if (template.nodeName !== null && template.nodeName !== name) {
@@ -296,7 +316,9 @@ export class Explainer {
   }
 
   #whyFewer(state: State, workload: ModelWorkload, missing: number): string[] {
-    const { spec, rejection } = workload;
+    const { spec } = workload;
+    const target = state.head[this.#stepper.offset(workload) + Word.Target]!;
+    const { rejection } = this.#stepper.world.kinds[kindOf(workload, target)]!.pod;
     const name = `${spec.kind}/${spec.title}`;
     if (rejection) return [`The API server rejects the pods of ${name}: ${rejection}.`];
     if (this.#isQuotaUsedUp(state, workload)) {

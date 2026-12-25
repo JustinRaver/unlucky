@@ -84,7 +84,7 @@ export class Scheduler {
    */
   #addUp(state: State, kind: number, removed: Uint8Array | null): void {
     const { workloads, kinds, resourceNames } = this.#world;
-    const own = workloads[kinds[kind]!.workload]!;
+    const own = kinds[kind]!.pod;
     const size = resourceNames.length;
     this.#used.fill(0);
     let ownNomination = false;
@@ -92,9 +92,9 @@ export class Scheduler {
       const pod = state.pods[i]!;
       const node = this.#codec.node(pod);
       if (node < 0 || removed?.[i]) continue;
-      const other = workloads[kinds[this.#codec.kind(pod)]!.workload]!;
+      const { pod: other, workload } = kinds[this.#codec.kind(pod)]!;
       if (this.#codec.phase(pod) === Phase.Unscheduled) {
-        if (other.priority < own.priority || other.spec.kind === 'DaemonSet') continue;
+        if (other.priority < own.priority || workloads[workload]!.spec.kind === 'DaemonSet') continue;
         if (this.#codec.kind(pod) === kind && !ownNomination) {
           ownNomination = true;
           continue;
@@ -106,8 +106,8 @@ export class Scheduler {
 
   /** https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/scheduler/framework/plugins/noderesources/fit.go */
   #hasRoom(node: number): boolean {
-    const { workloads, kinds, room, resourceNames } = this.#world;
-    const { requests } = workloads[kinds[this.#kind]!.workload]!;
+    const { kinds, room, resourceNames } = this.#world;
+    const { requests } = kinds[this.#kind]!.pod;
     const size = resourceNames.length;
     for (let r = 0; r < size; r++) {
       const at = node * size + r;

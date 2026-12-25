@@ -86,8 +86,15 @@ export interface Workload {
   /** False when the manifest leaves `spec.replicas` out, so that `kubectl apply` does not touch it. */
   replicasInManifest: boolean;
   template: PodTemplate;
-  /** The template of the pods that already run, while a changed manifest is applied. */
+  /** The template of the pods that already run, while a changed manifest is applied; see `applyOver`. */
   oldTemplate?: PodTemplate;
+  /**
+   * What it was before a change took it away. Then `kind` is Pod, because only its pods are left, and they are
+   * in deletion.
+   */
+  deletedKind?: WorkloadKind;
+  /** Parts of the manifest as text with sorted keys: any difference makes a new version, also one of an image. */
+  written: { template: string; fixed: Readonly<Record<string, string>> };
   /** Set by the comparison with a real cluster, which also scales past the limits of an autoscaler. */
   scaledTo?: number;
   /** `matchLabels` of the selector; empty for a Pod. */
@@ -165,6 +172,8 @@ export interface FieldNote {
 }
 
 export interface Manifests {
+  /** What runs already when these manifests are applied; without it they start on an empty cluster. */
+  before?: Manifests;
   workloads: Workload[];
   services: Service[];
   budgets: DisruptionBudget[];
