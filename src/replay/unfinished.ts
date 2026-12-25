@@ -12,6 +12,7 @@ export interface Everything {
   replicaSets: KubeObject[];
   budgets: KubeObject[];
   quotas: KubeObject[];
+  autoscalers: KubeObject[];
 }
 
 export interface Expectations {
@@ -27,7 +28,8 @@ export function unfinishedWork(everything: Everything, expected: Expectations): 
     staleStatus(everything, expected) ??
     first(everything.nodes, (node) => staleTaints(node, expected.silentNodes)) ??
     first(everything.pods, (pod) => podOnItsWay(pod, expected)) ??
-    first(everything.quotas, (quota) => staleQuota(quota, everything))
+    first(everything.quotas, (quota) => staleQuota(quota, everything)) ??
+    first(everything.autoscalers, (autoscaler) => sizeOutOfRange(autoscaler, everything))
   );
 }
 
@@ -110,4 +112,22 @@ function staleQuota({ metadata, status }: KubeObject, { pods, replicaSets }: Eve
       set.namespace === metadata.namespace && Number(spec?.replicas ?? 0) > Number(state?.replicas ?? 0),
   );
   return isRefused ? 'has room that a ReplicaSet has not used yet' : null;
+}
+
+/** An autoscaler corrects such a size without any metrics, but only looks every few seconds. */
+function sizeOutOfRange({ metadata, spec }: KubeObject, everything: Everything): string | null {
+  const { scaleTargetRef, minReplicas, maxReplicas } = spec as {
+    scaleTargetRef: { kind: string; name: string };
+    minReplicas?: number;
+    maxReplicas: number;
+  };
+  const { deployments, statefulSets, replicaSets } = everything;
+  const candidates = { Deployment: deployments, StatefulSet: statefulSets, ReplicaSet: replicaSets };
+  const target = candidates[scaleTargetRef.kind as keyof typeof candidates]?.find(
+    (object) =>
+      object.metadata.namespace === metadata.namespace && object.metadata.name === scaleTargetRef.name,
+  );
+  const size = Number(target?.spec?.replicas ?? 0);
+  if (size === 0 || (size >= (minReplicas ?? 1) && size <= maxReplicas)) return null;
+  return `has not corrected the size ${size} yet`;
 }

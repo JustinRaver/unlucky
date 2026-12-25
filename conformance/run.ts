@@ -15,7 +15,7 @@ import { snapshotOfCluster, snapshotOfModel, type Snapshot } from '../src/replay
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { Reference } from './reference.ts';
 
-const MAX_MODEL_STATES = 60_000;
+const MAX_MODEL_STATES = 300_000;
 
 const { values } = parseArgs({
   options: {
@@ -47,6 +47,10 @@ class Running {
    * quota refuses the new pods, nothing tells it that the size changed, and the status stays as it was.
    */
   differsOnlyInBudgets = false;
+
+  get verdictOnDifference(): Outcome {
+    return this.differsOnlyInBudgets ? 'known' : 'different';
+  }
 
   constructor(own: Case) {
     this.case = own;
@@ -159,15 +163,22 @@ async function compareAll(
   let everything = await driver.settle();
   const differing = running.filter((one) => !one.compare(everything, nameOf(one)));
   if (differing.length === 0) return everything;
-  for (const one of differing) one.strictHolds = one.strictHeld;
+  const isWaiting = (one: Running) =>
+    everything.pods.some(
+      ({ metadata, spec }) => metadata.namespace === one.case.namespace && !spec?.nodeName,
+    );
+  const mayBeLate = differing.filter(isWaiting);
+  for (const one of differing) if (!mayBeLate.includes(one)) one.outcome = one.verdictOnDifference;
+  if (mayBeLate.length === 0) return everything;
+  for (const one of mayBeLate) one.strictHolds = one.strictHeld;
   await driver.untilSchedulerRetries();
   everything = await driver.settle();
-  for (const one of differing) {
+  for (const one of mayBeLate) {
     if (one.compare(everything, nameOf(one))) {
       one.late++;
       one.report = '';
     } else {
-      one.outcome = one.differsOnlyInBudgets ? 'known' : 'different';
+      one.outcome = one.verdictOnDifference;
     }
   }
   return everything;

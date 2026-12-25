@@ -180,7 +180,9 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
   const codes: number[] = [];
   const nodes = world.nodes.map((_, node): DaemonNode => {
     // Room and rules between pods do not matter here: a pod that does not fit waits for its node.
-    const eligible = rules.allowedNodes[node] === 1 && (stepper.flags(node) & NodeFlag.Detected) === 0;
+    const eligible =
+      rules.allowedNodes[node] === 1 &&
+      (rules.toleratesUnreachable || (stepper.flags(node) & NodeFlag.Detected) === 0);
     return { eligible, pods: [], terminating: false };
   });
   for (let i = 0; i < current.count; i++) {
@@ -198,16 +200,21 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
   const scheduled = nodes.filter((node) => node.eligible || node.pods.length > 0).length;
   const limit = Math.max(1, scaledValue(workload.spec.maxUnavailable, scheduled, 'up'));
   const actions = syncDaemonSet(nodes, target, limit, workload.spec.strategy === 'OnDelete');
-  const create = actions.create.slice(
-    0,
-    Math.min(actions.create.length, stepper.quotaRoom(current, workload)),
-  );
-  if (create.length + actions.replaceNow.length > 0) {
+  const room = stepper.quotaRoom(current, workload);
+  const phase = world.constrainedPlacement ? Phase.Unscheduled : Phase.Bound;
+  if (room > 0 && actions.create.length > 0) {
+    // The controller creates them side by side in no fixed order, so with a quota any node can be the lucky one.
+    const batches = room < actions.create.length ? actions.create.map((node) => [node]) : [actions.create];
+    for (const batch of batches) {
+      const next = stepper.begin();
+      for (const node of batch) next.add(codec.pack(kind, node, phase));
+      stepper.commit(Step.SyncDaemonSet, workload.index, batch.length);
+    }
+  }
+  if (actions.replaceNow.length > 0) {
     const next = stepper.begin();
-    const phase = world.constrainedPlacement ? Phase.Unscheduled : Phase.Bound;
-    for (const node of create) next.add(codec.pack(kind, node, phase));
     for (const node of actions.replaceNow) stepper.terminate(next, codes[node]!);
-    stepper.commit(Step.SyncDaemonSet, workload.index, create.length);
+    stepper.commit(Step.SyncDaemonSet, workload.index, 0);
   }
   for (const node of actions.replaceOne) {
     stepper.terminate(stepper.begin(), codes[node]!);

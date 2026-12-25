@@ -25,7 +25,7 @@ export class Driver {
 
   async read(): Promise<Everything> {
     const { api } = this.#cluster;
-    const [pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas] =
+    const [pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas, autoscalers] =
       await Promise.all([
         api.list('Pod'),
         api.list('Node'),
@@ -35,8 +35,9 @@ export class Driver {
         api.list('ReplicaSet'),
         api.list('PodDisruptionBudget'),
         api.list('ResourceQuota'),
+        api.list('HorizontalPodAutoscaler'),
       ]);
-    return { pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas };
+    return { pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas, autoscalers };
   }
 
   /**

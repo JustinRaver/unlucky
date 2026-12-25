@@ -49,7 +49,7 @@ What may happen
   --races                   controllers can be milliseconds late, too
   --nodes-stay-down         a node that failed never comes back
   --drained-nodes-leave     a node that was drained never comes back
-  --max-states <n>          limit for each search (default ${2_000_000})
+  --max-states <n>          limit for each search (default ${MAX_STATES})
 
 Output
   --json   --format <text|json|github>   --verbose   --help   --version
@@ -91,7 +91,7 @@ export function readArguments(argv: string[]): Arguments {
       defaultMinReady,
     },
     likelyOnly: values.likely ?? false,
-    maxStates: count(values['max-states'], '--max-states', 1) ?? 2_000_000,
+    maxStates: count(values['max-states'], '--max-states', 1) ?? MAX_STATES,
     format,
     verbose: values.verbose ?? false,
     help: values.help ?? false,

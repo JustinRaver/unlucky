@@ -32,7 +32,7 @@ export function syncDaemonSet(
     const [pod] = pods;
     if (!pod) {
       if (eligible && !terminating) create.push(node);
-      if (eligible || terminating) unavailable++;
+      if (terminating) unavailable++;
     } else if (pod.revision === target) {
       if (!pod.available) unavailable++;
     } else if (pod.available) {
@@ -42,6 +42,8 @@ export function syncDaemonSet(
       unavailable++;
     }
   });
-  if (onDelete) return { create, replaceNow: [], replaceOne: [] };
+  // Old pods stay while a node still needs its first pod: `manage` returns the error of a refused creation, and
+  // updateDaemonSet then does not get to its rolling update. A full quota stops the rollout this way.
+  if (create.length > 0 || onDelete) return { create, replaceNow: [], replaceOne: [] };
   return { create, replaceNow, replaceOne: unavailable < maxUnavailable ? candidates : [] };
 }

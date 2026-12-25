@@ -135,3 +135,9 @@ test('a DaemonSet replaces old pods only while fewer than maxUnavailable are mis
   assert.deepEqual(syncDaemonSet([node(1, false), node(0)], 1, 1, false).replaceOne, []);
   assert.deepEqual(syncDaemonSet([node(0, false), node(0)], 1, 1, false).replaceNow, [0]);
 });
+
+test('a DaemonSet does not replace old pods while a node has none, for example because of a quota', () => {
+  const old: DaemonNode = { eligible: true, pods: [{ revision: 0, available: true }], terminating: false };
+  const empty: DaemonNode = { eligible: true, pods: [], terminating: false };
+  assert.deepEqual(syncDaemonSet([old, empty], 1, 1, false), { create: [1], replaceNow: [], replaceOne: [] });
+});
