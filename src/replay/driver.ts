@@ -30,15 +30,17 @@ export class Driver {
   readonly #cluster: KwokCluster;
   readonly #gated: boolean;
   readonly #limitMs: number;
+  readonly #quietMs: number;
   /** Drains that still wait for pods: by node name, the UIDs of the pods that were there when it began. */
   readonly drains = new Map<string, ReadonlySet<string>>();
   readonly #silent = new Set<string>();
   #touches = 0;
 
-  constructor(cluster: KwokCluster, gated: boolean, limitMs = 60_000) {
+  constructor(cluster: KwokCluster, gated: boolean, limitMs = 60_000, quietMs = QUIET_MS) {
     this.#cluster = cluster;
     this.#gated = gated;
     this.#limitMs = limitMs;
+    this.#quietMs = quietMs;
   }
 
   async read(): Promise<Everything> {
@@ -132,11 +134,13 @@ export class Driver {
     let reason = '';
     while (Date.now() < end) {
       const { open, total, scheduler } = await this.#cluster.activity();
+      const silentBefore = [...this.#silent];
       const everything = await this.read();
       // Without any node no plugin says why a pod does not fit, so the scheduler tries it again and again.
       const hasNodes = everything.nodes.length > 0;
       const waiting = open + (hasNodes ? scheduler.open : 0);
-      const lost = lostNodes(everything, this.#silent);
+      // Another case on the same cluster can bring a node back while the answer is on its way.
+      const lost = lostNodes(everything, new Set([...silentBefore, ...this.#silent]));
       if (lost.length > 0) {
         throw new Error(
           `this machine is too busy: kwok sent no sign of life for ${lost.length} nodes in time`,
@@ -148,7 +152,7 @@ export class Driver {
           ? `${waiting} items in the queues`
           : unfinishedWork(everything, { silentNodes: this.#silent, gated: this.#gated });
       if (problem === null) {
-        await delay(QUIET_MS);
+        await delay(this.#quietMs);
         const after = await this.#cluster.activity();
         const isSame = after.scheduler.open === 0 && after.scheduler.total === scheduler.total;
         if (after.open === 0 && after.total === total && (isSame || !hasNodes)) return everything;
@@ -326,19 +330,24 @@ export class Driver {
     await Promise.all(nodes.map((node) => this.silence(node)));
   }
 
-  /** The kubelet completes the deletions that waited for it, and then the node takes pods again. */
-  async bringBack(node: string, pods: KubeObject[]): Promise<void> {
+  /**
+   * The kubelets of nodes that come back together complete the deletions that waited for them, and then the nodes take
+   * pods again.
+   */
+  async bringBack(nodes: string[], pods: KubeObject[]): Promise<void> {
     const { api } = this.#cluster;
-    const own = podsOn(node, pods);
+    const own = nodes.flatMap((node) => podsOn(node, pods));
     for (const { metadata } of own.filter((pod) => pod.metadata.deletionTimestamp)) {
       await api.request('DELETE', api.path('Pod', metadata.namespace!, metadata.name), {
         gracePeriodSeconds: 0,
       });
     }
     await this.untilQuiet();
-    if (this.#silent.delete(node)) {
+    for (const node of nodes.filter((node) => this.#silent.has(node))) {
       await this.#holdLease(node, null, 1);
       await this.#setNodeReady(node);
+      // Not before it is ready: who waits at the same time would take the node for one that got lost.
+      this.#silent.delete(node);
     }
     // The containers start again, so for a moment none of them is ready.
     for (const pod of own.filter((pod) => !pod.metadata.deletionTimestamp)) {

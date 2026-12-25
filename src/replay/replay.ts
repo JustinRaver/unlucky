@@ -294,8 +294,7 @@ export class Replay {
         return this.#endWait(nodeName(subject), detail);
       case Step.NodeBack: {
         const { pods } = await this.#driver.untilQuiet();
-        for (const node of changed(NodeFlag.Down)) await this.#driver.bringBack(nodeName(node), pods);
-        return;
+        return this.#driver.bringBack(changed(NodeFlag.Down).map(nodeName), pods);
       }
       case Step.Crash:
         return this.#driver.crash(await this.#findPod(subject));

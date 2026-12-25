@@ -59,7 +59,7 @@ export class Release {
     if (!nodesReturn) return;
     for (const node of down) {
       const { pods } = await this.#driver.untilQuiet();
-      await this.#driver.bringBack(node, pods);
+      await this.#driver.bringBack([node], pods);
     }
     await this.#openGates(new Set());
   }

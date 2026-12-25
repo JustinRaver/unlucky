@@ -312,7 +312,7 @@ async function applyEvent(
       await Promise.all(event.nodes.map((node) => driver.silence(nodeOf(node))));
       break;
     case 'node-back':
-      await Promise.all(event.nodes.map((node) => driver.bringBack(nodeOf(node), last.pods)));
+      await driver.bringBack(event.nodes.map(nodeOf), last.pods);
       break;
     case 'crash': {
       const pods = observe(last, running.namespaces).pods.filter(
