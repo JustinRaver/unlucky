@@ -25,6 +25,9 @@ export interface Arguments {
   version: boolean;
 }
 
+/** Enough for 10 replicas that spread over 10 nodes; more needs too much memory for a check in a pipeline. */
+const MAX_STATES = 8_000_000;
+
 export const HELP = `unlucky finds the unluckiest day that your Kubernetes manifests can have.
 
 Usage
@@ -49,7 +52,7 @@ What may happen
   --races                   controllers can be milliseconds late, too
   --nodes-stay-down         a node that failed never comes back
   --drained-nodes-leave     a node that was drained never comes back
-  --max-states <n>          limit for each search (default ${MAX_STATES})
+  --max-states <n>          limit for each search (default ${MAX_STATES.toLocaleString('en-US')})
 
 Output
   --json   --format <text|json|github>   --verbose   --help   --version
