@@ -7,12 +7,13 @@ import { isController, Step } from '../model/steps.ts';
 import { allowedSize, kindOf, type ModelService, type ModelWorkload, realKind } from '../model/world.ts';
 import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
-import type { KubeObject } from './api.ts';
+import { isRefusedPod, type KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { applyManifests, WORKLOAD_KINDS, workloadOf } from './apply.ts';
 import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
 import { isBoundAtBirth, isByOrdinal, placementOrder } from './order.ts';
+import { hasQuotaRace, isOtherDaemonPod, without } from './races.ts';
 import { isAged, Release } from './release.ts';
 import {
   isPodReady,
@@ -25,6 +26,8 @@ import {
 } from './snapshot.ts';
 import { GATE, MARK } from './stages.ts';
 import { endpointsOf, type Everything } from './unfinished.ts';
+
+export { hasQuotaRace };
 
 /** A real controller decided something by chance that the replay cannot steer, so the story cannot be repeated. */
 export class OtherChoice extends Error {}
@@ -204,9 +207,14 @@ export class Replay {
     if (own.size === 0) return;
     // A StatefulSet creates a pod only when the one before is ready, so place and start one after the other.
     // A pod with `nodeName` is there as soon as its workload is, so each workload comes when its first pod is next.
+    const expected = new Set(order.map((pod) => this.#stepper.workloadOf(pod)));
     const createWorkload = async (workload: ModelWorkload) => {
       const object = later.get(workload);
-      if (later.delete(workload)) await api.create(object!, workload.spec.namespace);
+      if (!later.delete(workload)) return;
+      await api.create(object!, workload.spec.namespace).catch((error: unknown) => {
+        // The story knows of no such pod either.
+        if (expected.has(workload) || !isRefusedPod(object!, error)) throw error;
+      });
     };
     // The API server lets every pod in until the controller has written the limits into the status of a new quota.
     await this.#driver.untilQuiet();
@@ -276,7 +284,7 @@ export class Replay {
     }
   }
 
-  async #act(before: State, { step, subject, detail, after }: TraceStep): Promise<void> {
+  async #act(before: State, { step, subject, detail, victims, after }: TraceStep): Promise<void> {
     const { world, codec } = this.#stepper;
     const { api } = this.#cluster;
     const nodeName = (node: number) => world.nodes[node]!.name;
@@ -351,6 +359,8 @@ export class Replay {
         if (await this.#hasMoved(subject, detail)) return;
         return this.#place(subject, detail);
       case Step.Preempt:
+        // Among equal nodes and pods the scheduler takes the victims that started last: preemption.go.
+        for (const pod of await this.#realPods(before, victims)) await this.#driver.startLate(pod);
         return this.#place(subject, detail);
       case Step.PodAvailable:
         return this.#age(subject);
@@ -401,16 +411,23 @@ export class Replay {
     const end = steps.findIndex(({ step }, index) => index > 0 && !isController(step));
     const next = end < 0 ? steps : steps.slice(0, end);
     const victims = next.filter(({ step }) => step === Step.DeletePods).flatMap((step) => step.victims);
-    const existing = Array.from(before.pods.subarray(0, before.count));
-    const everything = victims.length > 0 ? await this.#driver.untilQuiet() : null;
-    const taken = new Set<string>();
-    for (const victim of victims) {
-      if (!existing.includes(victim) || this.#stepper.codec.phase(victim) === Phase.Unscheduled) continue;
-      const pod = this.#matching(everything!, victim).find(({ metadata }) => !taken.has(metadata.uid!));
-      if (!pod) continue;
-      taken.add(pod.metadata.uid!);
+    for (const pod of await this.#realPods(before, victims)) {
       await this.#driver.annotate(pod, 'controller.kubernetes.io/pod-deletion-cost', '-1000');
     }
+  }
+
+  /** For each pod of the state that is on a node another real one that looks like it, if there is one. */
+  async #realPods(state: State, pods: number[]): Promise<KubeObject[]> {
+    if (pods.length === 0) return [];
+    const existing = Array.from(state.pods.subarray(0, state.count));
+    const everything = await this.#driver.untilQuiet();
+    const found = new Map<string, KubeObject>();
+    for (const wanted of pods) {
+      if (!existing.includes(wanted) || this.#stepper.codec.phase(wanted) === Phase.Unscheduled) continue;
+      const pod = this.#matching(everything, wanted).find(({ metadata }) => !found.has(metadata.uid!));
+      if (pod) found.set(pod.metadata.uid!, pod);
+    }
+    return [...found.values()];
   }
 
   /** A wait that has begun only gets longer (taint_eviction.go processPodOnNode), so it has to begin again. */
@@ -583,47 +600,4 @@ export class Replay {
     const old = own.filter(({ metadata }) => metadata.annotations?.[MARK.revision] !== newest).length;
     return template && old > 0 ? `${old} of ${own.length} pods still run an old version` : null;
   }
-}
-
-/**
- * `rollingUpdate` goes through a map of Go, whose order is random:
- * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/daemon/update.go
- */
-function isOtherDaemonPod(
-  { onlyInCluster, onlyInModel }: { onlyInCluster: string[]; onlyInModel: string[] },
-  steps: TraceStep[],
-): boolean {
-  const isRollout = steps.some(({ step, victims }) => step === Step.SyncDaemonSet && victims.length > 0);
-  const anyNode = (lines: string[]) => lines.map((line) => line.replace(/ on \S+ /, ' ')).sort();
-  return (
-    isRollout &&
-    onlyInCluster.every((line) => line.startsWith('pod DaemonSet/')) &&
-    sameSnapshot(anyNode(onlyInCluster), anyNode(onlyInModel))
-  );
-}
-
-function without(lines: string[], others: string[]): string[] {
-  const rest = [...others];
-  return lines.filter((line) => {
-    const index = rest.indexOf(line);
-    if (index >= 0) rest.splice(index, 1);
-    return index < 0;
-  });
-}
-
-/** Whether in one of the states several owners of pods want the last room of a quota at the same time. */
-export function hasQuotaRace(stepper: Stepper, states: State[]): boolean {
-  return states.some((state) => {
-    const waiting = stepper.world.workloads.filter(
-      (workload) => workload.quotas.length > 0 && stepper.missingPods(state, workload) > 0,
-    );
-    const owners = waiting.reduce((sum, workload) => sum + stepper.missingOf(state, workload).length, 0);
-    return (
-      owners > 1 &&
-      waiting.some((workload) => {
-        const room = stepper.quotaRoom(state, workload);
-        return room > 0 && stepper.isQuotaContested(state, room);
-      })
-    );
-  });
 }

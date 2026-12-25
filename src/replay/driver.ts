@@ -376,6 +376,13 @@ export class Driver {
     await this.#cluster.api.patch('Pod', metadata.namespace!, metadata.name, patch, 'status');
   }
 
+  /** Makes a pod look as if it had started after all others. */
+  async startLate({ metadata }: KubeObject): Promise<void> {
+    const startTime = new Date(Date.now() + HOLD_SECONDS * 1000).toISOString();
+    const { api } = this.#cluster;
+    await api.patch('Pod', metadata.namespace!, metadata.name, { status: { startTime } }, 'status');
+  }
+
   async annotate({ metadata }: KubeObject, name: string, value: string | null): Promise<void> {
     const patch = { metadata: { annotations: { [name]: value } } };
     await this.#cluster.api.patch('Pod', metadata.namespace!, metadata.name, patch);

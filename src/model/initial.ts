@@ -42,7 +42,33 @@ export function settledStates(
   mayContinue: (states: number) => boolean,
 ): Pick<InitialStates, 'states' | 'complete'> {
   const { states, waiting, complete } = placeAll(stepper, mayContinue);
-  return { states: states.length > 0 ? states : waiting, complete };
+  if (states.length > 0) return { states, complete };
+  const settled = waiting.map((state) => withoutLaterPods(stepper, state));
+  return { states: [...new Map(settled.map((state) => [keyOf(state), state])).values()], complete };
+}
+
+/** An ordered StatefulSet creates no pod as long as an earlier one waits for a node. */
+function withoutLaterPods(stepper: Stepper, state: State): State {
+  const { codec, world } = stepper;
+  const left = stepper.newState();
+  left.copyFrom(state);
+  const waits = (pod: number) => codec.phase(pod) === Phase.Unscheduled;
+  const pods = Array.from(state.pods.subarray(0, state.count));
+  const ordinalOf = (pod: number) => world.kinds[codec.kind(pod)]!.ordinal;
+  for (const pod of pods) {
+    const { spec } = stepper.workloadOf(pod);
+    if (spec.kind !== 'StatefulSet' || spec.parallel || !waits(pod)) continue;
+    const isLater = pods.some(
+      (other) =>
+        waits(other) &&
+        stepper.workloadOf(other) === stepper.workloadOf(pod) &&
+        ordinalOf(other) < ordinalOf(pod),
+    );
+    if (isLater) left.removeAt(left.indexOf(pod));
+  }
+  stepper.settle(left);
+  codec.canonicalize(left);
+  return left;
 }
 
 /** `waiting` has the states in which the scheduler gets no further. */

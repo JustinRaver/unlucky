@@ -12,7 +12,7 @@ import { compileWorld, type World } from '../src/model/world.ts';
 import { apply as applyChange } from '../src/model/change.ts';
 import { applyManifests } from '../src/replay/apply.ts';
 import { applyOver } from '../src/check/change.ts';
-import { ApiError, type KubeObject } from '../src/replay/api.ts';
+import { isRefusedPod, type KubeObject } from '../src/replay/api.ts';
 import { KwokCluster } from '../src/replay/cluster.ts';
 import { Driver, observe } from '../src/replay/driver.ts';
 import { MARK } from '../src/replay/stages.ts';
@@ -289,11 +289,7 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
       if (object.kind === 'Node' || !isWanted(object.kind!)) continue;
       const { name, namespace = '' } = object.metadata;
       await api.create(object, namespace).catch((error: unknown) => {
-        // A controller tries again when the API server refuses a pod (403 for a quota, 422 for a request above the
-        // limit); a Pod without a controller just does not exist.
-        const isRefused =
-          object.kind === 'Pod' && error instanceof ApiError && [403, 422].includes(error.status);
-        if (!isRefused) throw error;
+        if (!isRefusedPod(object, error)) throw error;
         running.reference.refuse(name);
         running.strict.refuse(name);
       });

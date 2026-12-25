@@ -51,6 +51,11 @@ export class ApiError extends Error {
   }
 }
 
+/** Whether the API server refuses this Pod for good (403 for a quota, 422 for a limit). A controller would try again. */
+export function isRefusedPod({ kind }: KubeObject, error: unknown): boolean {
+  return kind === 'Pod' && error instanceof ApiError && [403, 422].includes(error.status);
+}
+
 export class KubeApi {
   readonly #base: string;
 

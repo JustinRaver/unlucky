@@ -116,7 +116,12 @@ export class Explainer {
     });
     reasons.push(...[...new Set([...lost, ...broken])].map((text) => `${capitalize(text)}.`));
     if (spec.kind === 'Pod' && existing === 0) {
-      reasons.push(`Pod/${spec.title} has no controller, so nothing creates it again.`);
+      const isRejected = world.kinds[kindOf(workload, target)]!.pod.rejection !== null;
+      reasons.push(
+        ...(isRejected
+          ? this.#whyFewer(state, workload, 1)
+          : [`Pod/${spec.title} has no controller, so nothing creates it again.`]),
+      );
     } else if (spec.kind === 'StatefulSet' && broken.length > 0) {
       reasons.push(
         `The StatefulSet controller waits until this pod is ready and does not replace it, also after the revert; somebody has to delete it by hand.`,

@@ -105,7 +105,8 @@ these two steps.
 
 - An outage is a state in which a service has fewer ready pods than the minimum (1, or `--min`).
 - "Stuck for ever" is a state from which **no** order of the free steps leads to a finished drain or rollout.
-  People can still repair it: delete a pod, change the manifest, add a node.
+  People can still repair it: delete a pod, change the manifest, add a node. The search takes shortcuts, for example
+  only the nodes that the scheduler likes best, so it proves this last state again without any of them.
 - The claim holds for the given events, budget and cluster, and only if the search was complete. The output
   always prints these bounds. Exit code 3 means that the search stopped at its limit.
 
@@ -150,7 +151,7 @@ unlucky prints a note for each field in your manifests that it does not know. By
 - the pause of the node controller when it loses a large part of a zone: if in a small cluster at least 3 nodes and
   55 % of a zone are gone but not all, Kubernetes stops to evict pods. The model evicts them anyway. That needs
   three failures of single nodes, so `--failures 3`. The pause when no node at all is ready is modelled. The comparison
-  below switches the first pause off, because its cases share a cluster;
+  below switches the first pause off, because its cases share a cluster, and so does the replay;
 - the pace of the node controller: it gives up one dead node of a zone every 10 seconds, the model all at once. The
   comparison and the replay raise this rate.
 
@@ -242,13 +243,13 @@ and no containers. "Ready" is a mark on the pod.
 
 The replay steers what the story leaves to chance. A scheduling gate holds a pod back until the story places it, a
 strongly weighted preference picks the node among those that the real filters allow, and the deletion cost picks the
-victims among pods that are equal. The replay also does the evictions of `kubectl drain` and writes the sizes of the
-autoscaler itself. At each point where the controllers are at rest it compares the whole state, and at the end it counts
-the ready endpoints, or opens every gate and checks that the drain or the rollout is still stuck.
+victims among pods that are equal. For a preemption the victims of the story get the latest start time. The replay
+also does the evictions of `kubectl drain` and writes the sizes of the autoscaler itself. At each point where the
+controllers are at rest it compares the whole state, and at the end it counts the ready endpoints, or opens every gate
+and checks that the drain or the rollout is still stuck.
 
-It cannot force the order of two controllers that act at the same moment, a budget that is out of date (`--races`),
-or a tie between victims of a preemption, which the scheduler breaks by start time. In three more cases it says that it
-cannot repeat the story, and does not count that as a difference:
+It cannot force the order of two controllers that act at the same moment, or a budget that is out of date (`--races`).
+In three more cases it says that it cannot repeat the story, and does not count that as a difference:
 
 - a quota has room for only some of the pods that several controllers or several ReplicaSets of one Deployment want at
   the same moment, and others got in than in the story;
