@@ -15,6 +15,11 @@ export interface Fix {
   workloads: string[];
   /** Other workloads of the report that can still break these until they are fixed, too, such as by a stuck drain. */
   needs: string[];
+  /**
+   * With the fix the pods of so many workloads can compete for room that a search of all of them did not end. The
+   * promise is then about each group of workloads alone. Empty when everything was searched together.
+   */
+  sharedRoom: string[];
   /** `null` when no combination holds. */
   changes: string[] | null;
   /** Strategic merge patches in YAML; empty when all changes need steps by hand. */
@@ -33,6 +38,8 @@ export interface Fix {
 }
 
 const MOST_CHANGES = 3;
+/** Of what is left, for one search of workloads that a change brings together; most of these are small or hopeless. */
+const TOGETHER_SHARE = 1 / 8;
 const ROLLOUT: ReadonlySet<EventKind> = new Set(['rollout']);
 
 /**
@@ -51,13 +58,16 @@ export function findFixes(
   return finder.find(chooseScope(input, nodes, options.model).manifests);
 }
 
-type Verdict = 'holds' | 'only-likely' | 'broken' | 'unknown';
+/** `crowded`: only the search of how workloads take each other's room did not end. */
+type Verdict = 'holds' | 'only-likely' | 'broken' | 'crowded' | 'unknown';
 
 /** What a search said, and about which manifests. */
 interface Judgement {
   verdict: Verdict;
   states: number;
   manifests: Manifests;
+  /** See `Fix`. */
+  sharedRoom: string[];
 }
 
 interface Choice {
@@ -75,6 +85,7 @@ class FixFinder {
   readonly #nodes: NodeSpec[];
   readonly #options: SearchOptions;
   readonly #allowance: Allowance;
+  readonly #crowded: Manifests[] = [];
 
   constructor(nodes: NodeSpec[], options: SearchOptions, allowance: Allowance) {
     this.#nodes = nodes;
@@ -143,7 +154,11 @@ class FixFinder {
     if (!judgement) return true;
     const final = this.#around(ids, current);
     if (isSameInput(final, judgement.manifests)) return true;
-    const { verdict, states } = this.#judgeWithRollout(startable, final);
+    const { verdict, states } = this.#judgeTogether(startable, final);
+    if (verdict === 'crowded') {
+      fix.sharedRoom = namesOf(final);
+      return true;
+    }
     fix.states = states;
     fix.onlyLikely ||= verdict === 'only-likely';
     return isGood(verdict);
@@ -151,13 +166,13 @@ class FixFinder {
 
   /** Tries the fix without the others, because a reader may apply only this one. */
   #needsOf(
-    { ids, changes, judgement }: Choice,
+    { fix, ids, changes, judgement }: Choice,
     startable: Manifests,
     groups: ReadonlySet<string>[],
   ): string[] {
     if (!judgement) return [];
     const changed = applyAll(changes, startable);
-    const around = idsOf(this.#around(ids, changed));
+    const around = fix.sharedRoom.length > 0 ? ids : idsOf(this.#around(ids, changed));
     const others = groups.filter((group) => ![...group].some((id) => ids.has(id)));
     const isHarmful = (group: ReadonlySet<string>) =>
       this.#canBreak(ids, this.#select(changed, new Set([...around, ...group])));
@@ -216,6 +231,7 @@ class FixFinder {
           fix: {
             workloads,
             needs: [],
+            sharedRoom: judgement.sharedRoom,
             changes: changes.map(({ title }) => title),
             patch: renderPatch(
               changes.flatMap((change) => change.patch(changed)),
@@ -255,8 +271,17 @@ class FixFinder {
     const around = this.#around(ids, changed);
     const met = [...idsOf(around)];
     if (met.length === ids.size || met.some((id) => later.has(id))) return alone;
-    const together = this.#judgeWithRollout(current, around);
+    const together = this.#judgeTogether(current, around);
+    if (together.verdict === 'crowded') return { ...alone, manifests: around, sharedRoom: namesOf(around) };
     return together.verdict === 'holds' ? { ...together, verdict: alone.verdict } : together;
+  }
+
+  #judgeTogether(old: Manifests, changed: Manifests): Judgement {
+    const isKnown = this.#crowded.some((known) => isSameInput(known, changed));
+    if (isKnown) return { verdict: 'crowded', states: 0, manifests: changed, sharedRoom: [] };
+    const judgement = this.#judgeWithRollout(old, changed, this.#allowance.part(TOGETHER_SHARE));
+    if (judgement.verdict === 'crowded') this.#crowded.push(changed);
+    return judgement;
   }
 
   /** The workloads together with all that can influence them. */
@@ -275,8 +300,8 @@ class FixFinder {
    * `changed` can be a part of `old`.
    * A new pod template starts a rollout, in which the old pods still follow the old rules.
    */
-  #judgeWithRollout(old: Manifests, changed: Manifests): Judgement {
-    const judgement = this.#judge(changed);
+  #judgeWithRollout(old: Manifests, changed: Manifests, allowance = this.#allowance): Judgement {
+    const judgement = this.#judge(changed, this.#options, allowance);
     const rollouts = restarted(old, changed);
     if (rollouts.length === 0 || !isGood(judgement.verdict)) return judgement;
     const oldTemplates = new Map(old.workloads.map((workload) => [idOf(workload), workload.template]));
@@ -286,7 +311,7 @@ class FixFinder {
         : workload,
     );
     const model = { ...this.#options.model, events: ROLLOUT, budget: rollouts.length };
-    const { verdict } = this.#judge({ ...changed, workloads }, { ...this.#options, model });
+    const { verdict } = this.#judge({ ...changed, workloads }, { ...this.#options, model }, allowance);
     return isGood(verdict) ? judgement : { ...judgement, verdict };
   }
 
@@ -294,14 +319,18 @@ class FixFinder {
     return this.#allowance.hasTime() && this.#allowance.states > 0;
   }
 
-  #judge(manifests: Manifests, options = this.#options): Judgement {
-    const runner = new Runner(this.#nodes, options, this.#allowance, { stopAtFirst: true });
+  #judge(manifests: Manifests, options = this.#options, allowance = this.#allowance): Judgement {
+    const runner = new Runner(this.#nodes, options, allowance, { stopAtFirst: true });
     const { found, blocked, unfinished, states } = runner.run(manifests);
+    const say = (verdict: Verdict): Judgement => ({ verdict, states, manifests, sharedRoom: [] });
     if (blocked.length > 0 || found.some(({ ways, unlikely }) => ways.length > 0 && !unlikely)) {
-      return { verdict: 'broken', states, manifests };
+      return say('broken');
     }
-    if (found.some(({ ways }) => ways.length > 0)) return { verdict: 'only-likely', states, manifests };
-    return { verdict: unfinished.length > 0 ? 'unknown' : 'holds', states, manifests };
+    if (unfinished.some(({ part }) => part !== 'shared-room' && part !== 'unlikely-placements'))
+      return say('unknown');
+    if (unfinished.some(({ part }) => part === 'shared-room')) return say('crowded');
+    if (found.some(({ ways }) => ways.length > 0)) return say('only-likely');
+    return say(unfinished.length > 0 ? 'unknown' : 'holds');
   }
 }
 
@@ -340,6 +369,7 @@ function noFix(workloads: string[], tried: number): Fix {
   return {
     workloads,
     needs: [],
+    sharedRoom: [],
     changes: null,
     patch: '',
     steps: [],

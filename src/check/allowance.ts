@@ -26,7 +26,11 @@ export class Allowance {
 
   /** Half of what is left, for a search that may not end, so that something remains for a simpler one. */
   half(): Allowance {
-    const seconds = Math.max(0, this.#end - this.#now()) / 2000;
-    return new Allowance(Math.ceil(this.states / 2), seconds, this.#now, this);
+    return this.part(1 / 2);
+  }
+
+  part(share: number): Allowance {
+    const seconds = (Math.max(0, this.#end - this.#now()) * share) / 1000;
+    return new Allowance(Math.ceil(this.states * share), seconds, this.#now, this);
   }
 }

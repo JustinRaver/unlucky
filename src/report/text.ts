@@ -222,7 +222,18 @@ class TextReport {
     return ` [${texts.join(', ')}]`;
   }
 
-  #fix({ workloads, needs, changes, patch, steps, rollouts, onlyLikely, complete, states }: Fix): string {
+  #fix({
+    workloads,
+    needs,
+    sharedRoom,
+    changes,
+    patch,
+    steps,
+    rollouts,
+    onlyLikely,
+    complete,
+    states,
+  }: Fix): string {
     const names = listOf(workloads);
     if (changes === null) {
       const text = complete
@@ -242,6 +253,11 @@ class TextReport {
         ? `, once ${shorten(needs, this.#options.all)} ${needs.length === 1 ? 'is' : 'are'} fixed, too`
         : '';
     lines.push(this.#dim(`${holds}${condition}${rollout}.`, '  '));
+    if (sharedRoom.length > 0) {
+      const names = shorten(sharedRoom, this.#options.all);
+      const text = `Not searched to the end: how the pods of ${names} take each other's room with it.`;
+      lines.push(...wrap(text, this.#width, `  ${this.#paint.warn('?')} `));
+    }
     if (steps.length > 0) {
       lines.push('', '  By hand, in this order:');
       steps.forEach((step, index) => lines.push(...wrap(step, this.#width, `    ${index + 1}. `)));

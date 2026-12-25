@@ -66,8 +66,11 @@ export function checkPatches(seed: number, most = 2): PatchResult | null {
   };
   const fixes = report.fixes.filter(({ changes, complete }) => changes !== null && complete);
   result.withoutFix = report.fixes.length - fixes.length;
-  const printed = fixes.filter(({ steps }) => steps.length === 0);
-  result.byHand = fixes.length - printed.length;
+  // The report itself says that these were not searched to the end.
+  const whole = fixes.filter(({ sharedRoom }) => sharedRoom.length === 0);
+  result.unfinished = fixes.length - whole.length;
+  const printed = whole.filter(({ steps }) => steps.length === 0);
+  result.byHand = whole.length - printed.length;
   for (const fix of printed) {
     result.patches++;
     verify([fix]);
