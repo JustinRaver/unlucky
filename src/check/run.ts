@@ -3,11 +3,10 @@ import { splitGroups } from '../model/groups.ts';
 import type { ModelOptions } from '../model/options.ts';
 import { Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import { Step } from '../model/steps.ts';
 import { compileWorld } from '../model/world.ts';
-import { isSameProperty, type Property } from '../search/search.ts';
 import type { Allowance } from './allowance.ts';
 import type { SearchOptions } from './options.ts';
+import { isStuckDrain, join, JointVerdict, needsDrainDone, type Searched, subsets } from './joint.ts';
 import { without } from './scope.ts';
 import { GroupSearch, type GroupResult, type Way } from './ways.ts';
 
@@ -20,13 +19,6 @@ export interface Found {
   blockedDrain?: boolean;
   /** Groups of which each blocks a drain that another one waits for. */
   deadlock?: Manifests;
-}
-
-interface Searched {
-  group: Manifests;
-  ways: Way[];
-  /** The groups that were joined to this one. */
-  members?: Searched[];
 }
 
 /** Workloads that cannot run at all, so that the search goes on without them. */
@@ -111,19 +103,45 @@ export class Runner {
    * decides about ways that depend on this.
    */
   #searchBlockedDrains(likelyOnly: boolean): void {
-    const blockers: Searched[] = this.#searched.filter(({ ways }) => ways.some(isStuckDrain));
-    blockers.push(...this.#searchDeadlocks(likelyOnly));
-    for (const { group: blocker, members } of blockers) {
-      for (const other of this.#searched) {
-        const { group, ways } = other;
-        if (group === blocker || members?.includes(other) || this.#isDone()) continue;
-        const { model } = this.#options;
-        if (!ways.some(needsDrainDone) && !needsClosedNode(group, this.#nodes, model)) continue;
-        const { search, result } = this.#search(join([blocker, group]), likelyOnly, this.#allowance.half());
-        if (!result.complete) this.#leaveOpen(group, 'blocked-drains');
-        this.#replaceWays(other, [blocker], search, result);
+    const { model } = this.#options;
+    const single = this.#searched.filter(({ ways }) => ways.some(isStuckDrain));
+    const circles = this.#searchDeadlocks(likelyOnly);
+    for (const own of this.#searched) {
+      const others = single.filter((blocker) => blocker !== own);
+      const foreign = circles.filter((members) => !members.includes(own));
+      if (others.length + foreign.length === 0 || this.#isDone()) continue;
+      if (!own.ways.some(needsDrainDone) && !needsClosedNode(own.group, this.#nodes, model)) continue;
+      // Each open drain needs only one group that blocks it.
+      const size = Math.min(model.parallelDrains, others.length);
+      const sets = [...(size > 0 ? subsets(others, size) : []), ...foreign];
+      const verdict = new JointVerdict(own);
+      for (const blockers of sets) this.#searchWith(verdict, blockers, likelyOnly);
+      // Any of the other groups can stop a drain that has to end in such a way.
+      if (sets.length > 1 && verdict.needsDrainDone) {
+        const isComplete = this.#searchWith(
+          verdict,
+          [...new Set([...others, ...foreign.flat()])],
+          likelyOnly,
+        );
+        if (!isComplete) verdict.doubt();
       }
+      this.#accept(verdict);
     }
+  }
+
+  #searchWith(verdict: JointVerdict, blockers: Searched[], likelyOnly: boolean): boolean {
+    const { group } = verdict.own;
+    const groups = [...blockers.map((blocker) => blocker.group), group];
+    const { search, result } = this.#search(join(groups), likelyOnly, this.#allowance.half());
+    if (!result.complete) this.#leaveOpen(group, 'blocked-drains');
+    verdict.add(search, result, groups);
+    return result.complete;
+  }
+
+  #accept(verdict: JointVerdict): void {
+    const { ways } = verdict.own;
+    ways.splice(0, ways.length, ...verdict.ownWays);
+    this.#outcome.found.push(...verdict.jointWays);
   }
 
   /**
@@ -131,7 +149,7 @@ export class Runner {
    * the second, and with another group it is the other way round. No group shows that alone. But each of them gets
    * stuck alone when a drained node stays closed, so only groups that do are searched together.
    */
-  #searchDeadlocks(likelyOnly: boolean): Searched[] {
+  #searchDeadlocks(likelyOnly: boolean): Searched[][] {
     const { model } = this.#options;
     if (model.parallelDrains < 2 || model.drainedNodes === 'stay' || this.#searched.length < 2) return [];
     const closing = { ...model, drainedNodes: 'stay' as const };
@@ -140,61 +158,29 @@ export class Runner {
       const { result } = this.#search(group, likelyOnly, this.#allowance.half(), closing);
       return !result.complete || result.ways.some(isStuckDrain);
     });
-    const found: Searched[] = [];
-    for (const members of partners(candidates, model.parallelDrains)) {
+    const found: Searched[][] = [];
+    // More than two drains can form longer circles.
+    const all = candidates.length < 2 ? [] : [candidates];
+    for (const members of model.parallelDrains > 2 ? all : subsets(candidates, 2)) {
       if (this.#isDone()) break;
-      const group = join(members.map((member) => member.group));
-      const { search, result } = this.#search(group, likelyOnly, this.#allowance.half());
-      if (!result.complete) this.#leaveOpen(group, 'blocked-drains');
+      const groups = members.map(({ group }) => group);
+      const deadlock = join(groups);
+      const { search, result } = this.#search(deadlock, likelyOnly, this.#allowance.half());
+      if (!result.complete) this.#leaveOpen(deadlock, 'blocked-drains');
       const known = members.flatMap(({ ways }) => ways.filter(isStuckDrain).map(({ events }) => events));
       const ways = result.ways.filter(
         (way) => isStuckDrain(way) && way.events < Math.min(...known, Infinity),
       );
       if (ways.length === 0) continue;
-      this.#outcome.found.push({ search, ways, unlikely: false, blockedDrain: true, deadlock: group });
-      members.forEach((member, index) =>
-        this.#replaceWays(
-          member,
-          members.slice(0, index).map((one) => one.group),
-          search,
-          result,
-        ),
-      );
-      found.push({ group, ways, members });
+      this.#outcome.found.push({ search, ways, unlikely: false, blockedDrain: true, deadlock });
+      for (const member of members) {
+        const verdict = new JointVerdict(member);
+        verdict.add(search, result, groups);
+        this.#accept(verdict);
+      }
+      found.push(members);
     }
     return found;
-  }
-
-  /** Takes over what a search of several groups says about one of them; `before` are the groups in front of it. */
-  #replaceWays(
-    { group, ways }: Searched,
-    before: Manifests[],
-    search: GroupSearch,
-    result: GroupResult,
-  ): void {
-    const own = result.ways.flatMap((way) => {
-      const property = propertyOf(way.property, before, group);
-      return property ? [{ way, property }] : [];
-    });
-    const better = own.filter(({ way, property }) => {
-      const known = ways.find((other) => isSameProperty(other.property, property));
-      const isWrong = known && result.complete && needsDrainDone(known) && known.events < way.events;
-      return !known || isWrong || way.events < known.events;
-    });
-    const isKept = (known: Way) => {
-      if (isStuckDrain(known)) return true;
-      if (better.some(({ property }) => isSameProperty(property, known.property))) return false;
-      const isConfirmed = own.some(({ property }) => isSameProperty(property, known.property));
-      return isConfirmed || !result.complete || !needsDrainDone(known);
-    };
-    ways.splice(0, ways.length, ...ways.filter(isKept));
-    if (better.length === 0) return;
-    this.#outcome.found.push({
-      search,
-      ways: better.map(({ way }) => way),
-      unlikely: false,
-      blockedDrain: true,
-    });
   }
 
   /** Returns the rest of a group when one of its workloads cannot start. */
@@ -253,45 +239,6 @@ export class Runner {
     const { found, blocked, unfinished } = this.#outcome;
     return blocked.length > 0 || unfinished.length > 0 || found.some(({ ways }) => ways.length > 0);
   }
-}
-
-function join(groups: Manifests[]): Manifests {
-  return {
-    ...groups[0]!,
-    workloads: groups.flatMap(({ workloads }) => workloads),
-    services: groups.flatMap(({ services }) => services),
-    budgets: groups.flatMap(({ budgets }) => budgets),
-    quotas: groups.flatMap(({ quotas }) => quotas),
-  };
-}
-
-/** Two drains wait for each other because of two groups; more drains can form longer circles. */
-function partners(candidates: Searched[], drains: number): Searched[][] {
-  if (drains > 2) return candidates.length > 1 ? [candidates] : [];
-  return candidates.flatMap((one, index) => candidates.slice(index + 1).map((other) => [one, other]));
-}
-
-/** A property of a joint search in the numbers of one of its groups; `null` when it belongs to another one. */
-function propertyOf(property: Property, before: Manifests[], own: Manifests): Property | null {
-  const shift = (list: 'services' | 'workloads', index: number) => {
-    const local = index - before.reduce((sum, group) => sum + group[list].length, 0);
-    return local >= 0 && local < own[list].length ? local : null;
-  };
-  if (property.kind === 'stuck-drain') return null;
-  if (property.kind === 'outage') {
-    const service = shift('services', property.service);
-    return service === null ? null : { kind: 'outage', service };
-  }
-  const workload = shift('workloads', property.workload);
-  return workload === null ? null : { kind: 'stuck-workload', workload };
-}
-
-function isStuckDrain({ property }: Way): boolean {
-  return property.kind === 'stuck-drain';
-}
-
-function needsDrainDone({ trace }: Way): boolean {
-  return trace.steps.some(({ step }) => step === Step.DrainDone);
 }
 
 /** Whether a pod can stay without a node although some nodes are open. */
