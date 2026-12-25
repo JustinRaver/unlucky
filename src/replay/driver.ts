@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
-import { MARK, SILENCE_SECONDS } from './stages.ts';
+import { MARK } from './stages.ts';
 import { type Everything, lostNodes, refusedOwners, unfinishedWork } from './unfinished.ts';
 
 const QUIET_MS = 150;
@@ -73,9 +73,7 @@ export class Driver {
   }
 
   async #untilIdle(): Promise<Everything> {
-    // The node controller first has to wait for the signs of life that do not come.
-    const silence = this.#silent.size > 0 ? SILENCE_SECONDS * 1000 : 0;
-    const end = Date.now() + this.#limitMs + silence;
+    const end = Date.now() + this.#limitMs;
     let reason = '';
     while (Date.now() < end) {
       const before = await this.#cluster.activity();

@@ -99,12 +99,22 @@ RESULTS
 - **The status of a second budget for the same pod is out of date.** A change of a pod wakes up only one of its
   budgets. The comparison leaves out the status of such budgets; the eviction API refuses these pods anyway.
 - **A budget does not notice a new size without new pods.** The disruption controller watches pods, not the size
-  of a workload. When a quota refuses the new pods, the status stays as it was. The run counts these cases as
-  known differences.
+  of a workload. When a new size changes no pod at once, for example because a quota refuses the new pods or
+  because the pod that has to go is already stopping on a dead node, the status stays as it was.
+- **A quota can let in one pod too many.** The quota controller adds up the pods in its cache. When that misses
+  a pod that has just been created, it writes a usage that is too low
+  ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/resourcequota/resource_quota_controller.go)).
+  The comparison makes this more frequent, because it recalculates quotas every 3 seconds.
+- **A StatefulSet can replace a pod twice in one rollout.** Its controller deletes pods by name, without their
+  UID ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go)).
+  When its cache still shows the old pod, it deletes the new one that has just taken the name. The model replaces
+  each pod once, also with `--races`.
 - **`nodeAffinityPolicy: Ignore` is not part of the comparison**, because the cases share a cluster and the
   scheduler would see the nodes of the others. Unit tests cover it.
 - **Quotas count a stopping pod on a dead node for up to 5 minutes longer.** The comparison makes the pause of
   the quota controller short.
+- **After a refusal by a quota, a controller waits twice as long for each new try, up to 1000 seconds.** The
+  comparison touches the object, which makes the controller try at once.
 
 ### Replay
 
