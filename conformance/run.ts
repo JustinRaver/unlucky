@@ -215,7 +215,7 @@ async function main(): Promise<number> {
         } catch (error) {
           errors.push(`cases ${batch[0]!.seed} to ${batch.at(-1)!.seed}: ${(error as Error).stack}`);
         } finally {
-          await cluster.stop();
+          await cluster?.stop();
         }
       }
     },

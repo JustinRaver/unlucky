@@ -1,3 +1,4 @@
+import type { Fix } from '../fix/search.ts';
 import type { Finding, Report, StoryStep, StoryTrace } from './types.ts';
 import { count, listOf } from './words.ts';
 
@@ -48,6 +49,7 @@ export function renderText(report: Report, options: TextOptions): string {
   } else {
     parts.push(paint.dim(boundsText(report)));
   }
+  parts.push(...(report.fixes ?? []).map((fix) => renderFix(fix, paint)));
   const notes = renderNotes(report);
   if (notes) parts.push(paint.dim(notes));
   return `${parts.join('\n\n')}\n`;
@@ -96,6 +98,25 @@ function renderFinding(finding: Finding, options: TextOptions, paint: Painter): 
       '  The search found this on a simplified cluster and ran out of states before it could repeat it on the full one.',
     );
   }
+  return lines.join('\n');
+}
+
+function renderFix({ workloads, changes, patch, tried, states }: Fix, paint: Painter): string {
+  if (changes === null) {
+    return `${paint.warn('No fix found')} for ${listOf(workloads)}: ${count(tried, 'combination')} of up to 3 changes did not help.`;
+  }
+  const lines = [
+    `${paint.good('Smallest fix that holds')} for ${listOf(workloads)} ` +
+      paint.dim(
+        `(${number(states)} states, no way left; ${count(tried, 'cheaper combination')} did not help)`,
+      ),
+    ...changes.map((change) => `  - ${change}`),
+    '',
+    ...patch
+      .trimEnd()
+      .split('\n')
+      .map((line) => (line ? `    ${line}` : '')),
+  ];
   return lines.join('\n');
 }
 

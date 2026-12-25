@@ -218,6 +218,7 @@ function parseWorkload(
     replicas: bare ? 1 : asCount(spec.replicas, 1, `${at}.replicas`),
     replicasInManifest: spec.replicas !== undefined && spec.replicas !== null,
     template: pod,
+    selectorLabels: asStringMap(asRecord(spec.selector, `${at}.selector`).matchLabels, `${at}.matchLabels`),
     minReadySeconds: asCount(spec.minReadySeconds, 0, `${at}.minReadySeconds`),
     strategy:
       kind === 'Deployment'

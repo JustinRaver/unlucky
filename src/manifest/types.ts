@@ -72,6 +72,8 @@ export interface Workload {
   /** False when the manifest leaves `spec.replicas` out, so that `kubectl apply` does not touch it. */
   replicasInManifest: boolean;
   template: PodTemplate;
+  /** `matchLabels` of the selector; empty for a Pod. */
+  selectorLabels: Labels;
   minReadySeconds: number;
   strategy: 'RollingUpdate' | 'Recreate' | 'OnDelete' | 'None';
   maxSurge: IntOrPercent;

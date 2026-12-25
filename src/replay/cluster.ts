@@ -139,8 +139,16 @@ export class KwokCluster {
         await delay(200);
       }
     }
+    const state = await docker(
+      'inspect',
+      '--format',
+      '{{.State.Status}}, exit code {{.State.ExitCode}}',
+      this.name,
+    );
+    const { stdout, stderr } = await run('docker', ['logs', '--tail', '15', this.name]);
     throw new Error(
-      `the control plane in ${this.name} was not ready after ${START_LIMIT_MS / 1000} s: ${problem}`,
+      `the control plane in ${this.name} was not ready after ${START_LIMIT_MS / 1000} s: ${problem}\n` +
+        `container: ${state.trim()}\n${stdout}${stderr}`,
     );
   }
 }

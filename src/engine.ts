@@ -1,5 +1,6 @@
 /** The part of unlucky that runs everywhere, also in a browser: no file, no process, no network. */
 export { check, type CheckHooks } from './report/build.ts';
+export { findFixes, type Fix } from './fix/search.ts';
 export type { SearchOptions } from './check/ways.ts';
 export { InputError } from './manifest/errors.ts';
 export { defaultNodes, parseClusterFile } from './manifest/cluster.ts';

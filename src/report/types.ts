@@ -1,3 +1,4 @@
+import type { Fix } from '../fix/search.ts';
 import type { FieldNote } from '../manifest/types.ts';
 
 /** Everything that the command line prints, as plain data. docs/JSON.md describes it for users. */
@@ -5,6 +6,8 @@ export interface Report {
   version: 1;
   verdict: 'holds' | 'broken' | 'unfinished';
   findings: Finding[];
+  /** Only for the command `fix`: one entry per group of workloads that can break. */
+  fixes?: Fix[];
   bounds: Bounds;
   notes: FieldNote[];
   skippedKinds: { kind: string; count: number }[];

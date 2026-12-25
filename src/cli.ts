@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { HELP, readArguments, type Arguments } from './cli/args.ts';
 import { readInput } from './cli/input.ts';
+import { findFixes } from './fix/search.ts';
 import { InputError } from './manifest/errors.ts';
 import { check } from './report/build.ts';
 import { renderText } from './report/text.ts';
@@ -24,7 +25,10 @@ function main(): number {
   }
   const { manifests, nodes } = readInput(args);
   const { model, maxStates, likelyOnly } = args;
-  const report = check(manifests, nodes, { model, maxStates, likelyOnly }, { now: () => performance.now() });
+  const options = { model, maxStates, likelyOnly };
+  const report = check(manifests, nodes, options, { now: () => performance.now() });
+  if (args.command === 'fix' && report.verdict === 'broken')
+    report.fixes = findFixes(manifests, nodes, options);
   process.stdout.write(render(report, args));
   return EXIT[report.verdict];
 }
