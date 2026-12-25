@@ -1,7 +1,7 @@
 import type { Snapshot } from '../src/replay/snapshot.ts';
 
-/** Three things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
-export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice';
+/** Four things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
+export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice' | 'late-taint';
 
 export interface Facts {
   /**
@@ -20,6 +20,11 @@ export interface Facts {
    * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go
    */
   replacedTwice: ReadonlySet<string>;
+  /**
+   * Pods on a dead node that are younger than its taint. The eviction controller and the scheduler have caches of their
+   * own: a pod that tolerates the taint for 0 seconds is replaced at once, and the scheduler may not know the taint yet.
+   */
+  placedAfterTaint?: Snapshot;
 }
 
 /** The known reason why the cluster is in none of the states that the model allows, or `null`. */
@@ -31,6 +36,14 @@ export function explainDifference(seen: Snapshot, allowed: Snapshot[], facts: Fa
     return allowed.some((model) => keep(model, ignored).join('\n') === own.join('\n'));
   };
   if (facts.oldBudgets.size > 0 && isSame(isOldBudget)) return 'old-budget';
+  const late = facts.placedAfterTaint ?? [];
+  const { more: before, less: unseen } = compareLines(seen, late);
+  if (
+    late.length > 0 &&
+    unseen.length === 0 &&
+    allowed.some((model) => model.join('\n') === before.join('\n'))
+  )
+    return 'late-taint';
   // What follows from the number of pods is different as well.
   const isTotal = (line: string) => /^(PodDisruptionBudget|Service)\//.test(line);
   const isTwice = (line: string) => facts.replacedTwice.has(/^pod StatefulSet\/(\S+)/.exec(line)?.[1] ?? '');

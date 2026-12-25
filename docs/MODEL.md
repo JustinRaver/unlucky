@@ -151,6 +151,10 @@ The comparison counts a case here only when everything that the difference canno
   UID ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go)).
   When its cache still shows the old pod, it deletes the new one that has just taken the name. The model replaces
   each pod once, also with `--races`.
+- **The scheduler can put a pod on a dead node that has just got its taint.** The eviction controller and the scheduler
+  have caches of their own. A pod that tolerates `node.kubernetes.io/unreachable` for 0 seconds is deleted and replaced
+  at once, and when the scheduler does not know the taint yet, the new pod goes to the same dead node, and so on. The
+  comparison accepts only pods that are younger than the taint of their node.
 - **`nodeAffinityPolicy: Ignore` is not part of the comparison**, because the cases share a cluster and the
   scheduler would see the nodes of the others. Unit tests cover it.
 - **Quotas count a stopping pod on a dead node for up to 5 minutes longer.** The comparison makes the pause of

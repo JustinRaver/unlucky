@@ -13,7 +13,12 @@ import { KwokCluster } from '../src/replay/cluster.ts';
 import { Driver, observe } from '../src/replay/driver.ts';
 import { endpointsOf, type Everything } from '../src/replay/unfinished.ts';
 import { clusterNode, clusterObjects, versionMarks, pausedDeployments } from '../src/replay/objects.ts';
-import { comparableBudgets, snapshotOfCluster, type Snapshot } from '../src/replay/snapshot.ts';
+import {
+  comparableBudgets,
+  lineOfClusterPod,
+  snapshotOfCluster,
+  type Snapshot,
+} from '../src/replay/snapshot.ts';
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { explainDifference, type Known } from './known.ts';
 import { endpointLine, Reference } from './reference.ts';
@@ -127,6 +132,24 @@ class Running {
       oldBudgets,
       exceedsQuota: this.#exceedsQuota(everything),
       replacedTwice,
+      placedAfterTaint: this.#placedAfterTaint(everything),
+    });
+  }
+
+  #placedAfterTaint(everything: Everything): Snapshot {
+    const observed = observe(everything, this.namespaces);
+    const taintedAt = new Map(
+      everything.nodes.map(({ metadata, spec }) => {
+        const taints = (spec?.taints ?? []) as { key: string; timeAdded?: string }[];
+        const times = taints.filter(({ key }) => key === 'node.kubernetes.io/unreachable');
+        return [metadata.name, Math.min(...times.map(({ timeAdded }) => Date.parse(timeAdded ?? '')))];
+      }),
+    );
+    return observed.pods.flatMap((pod) => {
+      const { creationTimestamp, deletionTimestamp } = pod.metadata;
+      const since = taintedAt.get(String(pod.spec?.nodeName)) ?? NaN;
+      if (!deletionTimestamp || !(Date.parse(creationTimestamp!) >= since)) return [];
+      return lineOfClusterPod(this.world, observed, pod) ?? [];
     });
   }
 

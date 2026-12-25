@@ -69,7 +69,7 @@ async function main(): Promise<number> {
     `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
       `${amount('known')} show a known difference (${known('old-budget')} an old budget status, ` +
-      `${known('exceeded-quota')} a quota that let in too many pods, ${known('replaced-twice')} a pod replaced twice), ` +
+      `${known('exceeded-quota')} a quota that let in too many pods, ${known('replaced-twice')} a pod replaced twice, ${known('late-taint')} a pod placed before the scheduler saw a taint), ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
   );
