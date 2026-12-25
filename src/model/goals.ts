@@ -19,12 +19,17 @@ export function readyEndpoints({ codec }: Stepper, state: State, service: ModelS
  * The drain of a machine that never comes back waits for ever, too, whatever the manifests say. So it does not
  * count: a report of it would be true for every workload.
  */
-export function isDraining({ world, codec }: Stepper, state: State): boolean {
+export function isDraining(stepper: Stepper, state: State): boolean {
+  const { world, codec } = stepper;
   for (let node = 0; node < world.nodes.length; node++) {
     const flags = state.head[codec.layout.node + node]!;
-    if (flags & NodeFlag.Draining && (world.options.nodesReturn || !(flags & NodeFlag.Down))) return true;
+    if (flags & NodeFlag.Draining && !isLostForEver(stepper, state, node)) return true;
   }
   return false;
+}
+
+function isLostForEver({ world, codec }: Stepper, state: State, node: number): boolean {
+  return !world.options.nodesReturn && (state.head[codec.layout.node + node]! & NodeFlag.Down) !== 0;
 }
 
 export function hasBrokenTarget({ codec }: Stepper, state: State, workload: ModelWorkload): boolean {
@@ -32,7 +37,10 @@ export function hasBrokenTarget({ codec }: Stepper, state: State, workload: Mode
   return (state.head[at + Word.Broken]! & (1 << state.head[at + Word.Target]!)) !== 0;
 }
 
-/** Every wanted pod exists in the wanted version and is available, and nothing else is left. */
+/**
+ * Every wanted pod exists in the wanted version and is available. A pod in deletion does not count: on a machine
+ * that never comes back it stays for ever, and where a controller waits for it, a wanted pod is missing.
+ */
 export function hasWantedState(stepper: Stepper, state: State, workload: ModelWorkload): boolean {
   const { world, codec } = stepper;
   const at = codec.offset(workload);
@@ -42,7 +50,9 @@ export function hasWantedState(stepper: Stepper, state: State, workload: ModelWo
   for (let i = 0; i < state.count; i++) {
     const pod = state.pods[i]!;
     const kind = world.kinds[codec.kind(pod)]!;
-    if (kind.workload !== workload.index) continue;
+    if (kind.workload !== workload.index || codec.phase(pod) === Phase.Terminating) continue;
+    // Every DaemonSet has a pod on a machine that never comes back; that says nothing about the manifests.
+    if (workloadKind === 'DaemonSet' && isLostForEver(stepper, state, codec.node(pod))) continue;
     if (codec.phase(pod) !== Phase.Available) return false;
     const mayBeOld = strategy === 'OnDelete' || (workloadKind === 'StatefulSet' && kind.ordinal < partition);
     if (kind.revision !== target && !mayBeOld) return false;

@@ -148,7 +148,7 @@ export function compileWorld(
     kinds.map((kind, index) => ({
       namespace: namespaceOf(index),
       labels: labels[index]!,
-      template: schedulingTemplate(workloads[kind.workload]!.spec),
+      template: schedulingTemplate(workloads[kind.workload]!.spec, kind.revision),
       group: spreadGroup(workloads[kind.workload]!, kind),
     })),
     nodes,
@@ -269,7 +269,11 @@ const DAEMON_TOLERATIONS: Toleration[] = [
   seconds: null,
 }));
 
-function schedulingTemplate({ kind, template }: Workload): PodTemplate {
+function schedulingTemplate(
+  { kind, template: newest, oldTemplate }: Workload,
+  revision: number,
+): PodTemplate {
+  const template = revision === 0 && oldTemplate ? oldTemplate : newest;
   if (kind !== 'DaemonSet') return template;
   return { ...template, tolerations: [...template.tolerations, ...DAEMON_TOLERATIONS] };
 }

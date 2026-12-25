@@ -2,7 +2,8 @@ import { Allowance } from '../check/allowance.ts';
 import { completeOptions, type PartialOptions, type SearchOptions } from '../check/options.ts';
 import { namesOf, Runner } from '../check/run.ts';
 import { chooseScope, without } from '../check/scope.ts';
-import type { Manifests, NodeSpec } from '../manifest/types.ts';
+import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
+import type { EventKind } from '../model/options.ts';
 import { splitGroups } from '../model/groups.ts';
 import { listCandidates, type Candidate } from './candidates.ts';
 import { renderPatch } from './patch.ts';
@@ -16,6 +17,8 @@ export interface Fix {
   patch: string;
   /** What to do by hand, in this order, because a patch would do harm. */
   steps: string[];
+  /** Workloads that get a new pod template, so that their pods are replaced; the search covers this rollout. */
+  rollouts: string[];
   /** True when the fix holds only while the scheduler places the pods as it prefers. */
   onlyLikely: boolean;
   /** How many combinations were searched before this one, and the states of the search that proves it. */
@@ -26,6 +29,7 @@ export interface Fix {
 }
 
 const MOST_CHANGES = 3;
+const ROLLOUT: ReadonlySet<EventKind> = new Set(['rollout']);
 
 /**
  * For every group of workloads that can break: the cheapest combination of changes for which the same search,
@@ -62,28 +66,40 @@ class FixFinder {
     const startable = first.blocked.reduce((rest, { workload }) => without(rest, workload), manifests);
     return splitGroups(startable, this.#nodes, this.#options.model).flatMap((group) => {
       const broken = first.found.some(
-        ({ search, ways }) => ways.length > 0 && search.names.some((name) => namesOf(group).includes(name)),
+        ({ search, ways, blockedDrain }) =>
+          !blockedDrain && ways.length > 0 && search.names.some((name) => namesOf(group).includes(name)),
       );
-      return broken ? [this.#fixGroup(group)] : [];
+      return broken ? [this.#fixGroup(group, manifests)] : [];
     });
   }
 
-  #fixGroup(group: Manifests): Fix {
+  #fixGroup(group: Manifests, all: Manifests): Fix {
     const workloads = namesOf(group);
     let tried = 0;
     let fallback: Fix | null = null;
-    for (const changes of combinations(listCandidates(group))) {
+    for (const changes of combinations(listCandidates(group, all))) {
       if (!this.#allowance.hasTime() || this.#allowance.states === 0) {
         return fallback ?? { ...noFix(workloads, tried), complete: false };
       }
       const changed = changes.reduce((current, { apply }) => apply(current), group);
       const { verdict, states } = this.#judge(changed);
-      if (verdict === 'holds' || (verdict === 'only-likely' && !fallback)) {
+      const rollouts = changed.workloads.filter(
+        ({ template }, index) => template !== group.workloads[index]!.template,
+      );
+      if (
+        (verdict === 'holds' || (verdict === 'only-likely' && !fallback)) &&
+        this.#mayApply(group, changed, rollouts)
+      ) {
         const fix: Fix = {
           workloads,
           changes: changes.map(({ title }) => title),
-          patch: renderPatch(changes.flatMap((change) => change.patch)),
+          patch: renderPatch(
+            changes.flatMap((change) => change.patch(changed)),
+            ({ kind, metadata: { name } }) =>
+              kind === 'PodDisruptionBudget' && !group.budgets.some((budget) => budget.name === name),
+          ),
           steps: changes.flatMap((change) => change.steps ?? []),
+          rollouts: rollouts.map(({ kind, name }) => `${kind}/${name}`),
           onlyLikely: verdict === 'only-likely',
           tried,
           states,
@@ -97,8 +113,18 @@ class FixFinder {
     return fallback ?? noFix(workloads, tried);
   }
 
-  #judge(manifests: Manifests): { verdict: Verdict; states: number } {
-    const options = { ...this.#options };
+  /** A new pod template starts a rollout, in which the old pods still follow the old rules. */
+  #mayApply(old: Manifests, changed: Manifests, rollouts: Workload[]): boolean {
+    if (rollouts.length === 0) return true;
+    const workloads = changed.workloads.map((workload, index) =>
+      rollouts.includes(workload) ? { ...workload, oldTemplate: old.workloads[index]!.template } : workload,
+    );
+    const model = { ...this.#options.model, events: ROLLOUT, budget: rollouts.length };
+    const { verdict } = this.#judge({ ...changed, workloads }, { ...this.#options, model });
+    return verdict === 'holds' || verdict === 'only-likely';
+  }
+
+  #judge(manifests: Manifests, options = this.#options): { verdict: Verdict; states: number } {
     const runner = new Runner(this.#nodes, options, this.#allowance, { stopAtFirst: true });
     const { found, blocked, unfinished, states } = runner.run(manifests);
     if (blocked.length > 0 || found.some(({ ways, unlikely }) => ways.length > 0 && !unlikely)) {
@@ -115,6 +141,7 @@ function noFix(workloads: string[], tried: number): Fix {
     changes: null,
     patch: '',
     steps: [],
+    rollouts: [],
     onlyLikely: false,
     tried,
     states: 0,

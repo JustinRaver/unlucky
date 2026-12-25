@@ -1,6 +1,12 @@
 import { HOSTNAME, ZONE } from '../manifest/cluster.ts';
 import { matches, selectorFromLabels, type Labels } from '../manifest/selector.ts';
-import type { DisruptionBudget, Manifests, SpreadConstraint, Workload } from '../manifest/types.ts';
+import type {
+  DisruptionBudget,
+  Manifests,
+  PodAffinityTerm,
+  SpreadConstraint,
+  Workload,
+} from '../manifest/types.ts';
 import type { ApiObject } from './patch.ts';
 
 /** One small change of the manifests. */
@@ -11,8 +17,9 @@ export interface Candidate {
   /** Two candidates that touch the same thing exclude each other. */
   touches: string;
   apply: (manifests: Manifests) => Manifests;
-  patch: ApiObject[];
-  /** Replaces a patch that would do harm on the way to a good end. */
+  /** Gets the manifests with all changes, because two changes can touch the same list. */
+  patch: (changed: Manifests) => ApiObject[];
+  /** What to do by hand, where a patch would do harm on the way to a good end. */
   steps?: string[];
 }
 
@@ -21,14 +28,15 @@ type Change<T> = (object: T) => T;
 const APPS = 'apps/v1';
 const POLICY = 'policy/v1';
 
-export function listCandidates(manifests: Manifests): Candidate[] {
+/** `all` are the manifests that this group of workloads comes from. */
+export function listCandidates(manifests: Manifests, all: Manifests): Candidate[] {
   return [
-    ...manifests.workloads.flatMap((workload) => forWorkload(manifests, workload)),
+    ...manifests.workloads.flatMap((workload) => forWorkload(manifests, workload, all)),
     ...manifests.budgets.flatMap((budget) => forBudget(manifests, budget)),
   ];
 }
 
-function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
+function forWorkload(manifests: Manifests, workload: Workload, all: Manifests): Candidate[] {
   const { kind, name } = workload;
   if (kind === 'Pod' || kind === 'DaemonSet') return [];
   const id = `${kind}/${name}`;
@@ -37,7 +45,8 @@ function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
     cost: number,
     what: string,
     edit: Change<Workload>,
-    spec: object,
+    spec: object | ((changed: Workload) => object),
+    steps?: string[],
   ): Candidate => ({
     title: `${id}: ${title}`,
     cost,
@@ -46,11 +55,17 @@ function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
       ...all,
       workloads: all.workloads.map((other) => (isSame(other, workload) ? edit(other) : other)),
     }),
-    patch: [{ apiVersion: APPS, kind, metadata: metadataOf(workload), spec }],
+    patch: (changed) => {
+      if (steps) return [];
+      const now = changed.workloads.find((other) => isSame(other, workload))!;
+      const part = typeof spec === 'function' ? spec(now) : spec;
+      return [{ apiVersion: APPS, kind, metadata: metadataOf(workload), spec: part }];
+    },
+    ...(steps ? { steps } : {}),
   });
   const found: Candidate[] = [];
 
-  if (!manifests.budgets.some((budget) => selects(budget, workload))) found.push(newBudget(workload));
+  if (!manifests.budgets.some((budget) => selects(budget, workload))) found.push(newBudget(workload, all));
 
   if (kind === 'Deployment') {
     const rollout = (maxSurge: number, maxUnavailable: number) =>
@@ -69,16 +84,18 @@ function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
     found.push(rollout(1, 0), rollout(0, 1));
   }
   if (kind === 'StatefulSet' && !workload.parallel) {
-    // The field cannot change on a living object, so the StatefulSet has to be created again.
     found.push(
       change(
-        'podManagementPolicy: Parallel (needs a new StatefulSet)',
+        'podManagementPolicy: Parallel',
         3,
         'podManagementPolicy',
         (own) => ({ ...own, parallel: true }),
-        {
-          podManagementPolicy: 'Parallel',
-        },
+        {},
+        [
+          `Set podManagementPolicy: Parallel in the manifest of ${id}.`,
+          `This field cannot change on a living object, so run ${kubectl('delete', workload)} --cascade=orphan, which ` +
+            'keeps the pods, and apply the manifest at once.',
+        ],
       ),
     );
   }
@@ -94,9 +111,13 @@ function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
         1,
         'replicas',
         (own) => ({ ...own, replicasInManifest: false, replicas: autoscaler.minReplicas }),
-        {
-          replicas: null,
-        },
+        {},
+        // https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling
+        [
+          `Remove the field replicas from the manifest of ${id}.`,
+          `Before the next apply, run ${kubectl('apply edit-last-applied', workload)} and delete replicas there, too. ` +
+            'Without this step the apply removes the field, the API server fills in 1, and the workload shrinks to 1 pod at once.',
+        ],
       ),
     );
   }
@@ -114,7 +135,7 @@ function forWorkload(manifests: Manifests, workload: Workload): Candidate[] {
             isSame(other, autoscaler) ? { ...other, minReplicas } : other,
           ),
         }),
-        patch: [
+        patch: () => [
           {
             apiVersion: 'autoscaling/v2',
             kind: 'HorizontalPodAutoscaler',
@@ -139,7 +160,7 @@ type MakeChange = (
   cost: number,
   what: string,
   edit: Change<Workload>,
-  spec: object,
+  spec: object | ((changed: Workload) => object),
 ) => Candidate;
 
 function placement(workload: Workload, change: MakeChange): Candidate[] {
@@ -163,7 +184,6 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
       honorTaints: true,
       matchLabelKeys: [],
     };
-    const spread = [...template.spread.filter((other) => other.topologyKey !== topologyKey), constraint];
     found.push(
       change(
         `topologySpreadConstraints on ${topologyKey}, DoNotSchedule`,
@@ -173,9 +193,7 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
           withTemplate({
             spread: [...own.template.spread.filter((other) => other.topologyKey !== topologyKey), constraint],
           })(own),
-        {
-          template: { spec: { topologySpreadConstraints: spread.map(toYaml) } },
-        },
+        spreadPatch,
       ),
     );
   }
@@ -191,9 +209,7 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
         1,
         'taints policy',
         withTemplate({ spread }),
-        {
-          template: { spec: { topologySpreadConstraints: spread.map(toYaml) } },
-        },
+        spreadPatch,
       ),
     );
   }
@@ -214,12 +230,10 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
               affinity: {
                 podAntiAffinity: {
                   requiredDuringSchedulingIgnoredDuringExecution: null,
-                  preferredDuringSchedulingIgnoredDuringExecution: preferred.map(
-                    ({ weight, topologyKey, selector: own }) => ({
-                      weight,
-                      podAffinityTerm: { topologyKey, labelSelector: selectorYaml(own) },
-                    }),
-                  ),
+                  preferredDuringSchedulingIgnoredDuringExecution: preferred.map(({ weight, ...term }) => ({
+                    weight,
+                    podAffinityTerm: termYaml(term),
+                  })),
                 },
               },
             },
@@ -231,8 +245,18 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
   return found;
 }
 
-function newBudget(workload: Workload): Candidate {
-  const { namespace, name, source, line } = workload;
+/** Without `$patch: replace` the fields of an old constraint for the same topology key would survive. */
+function spreadPatch({ template: { spread } }: Workload): object {
+  return {
+    template: { spec: { topologySpreadConstraints: [{ $patch: 'replace' }, ...spread.map(toYaml)] } },
+  };
+}
+
+function newBudget(workload: Workload, { budgets }: Manifests): Candidate {
+  const { namespace, source, line } = workload;
+  // A patch with the name of a budget for other pods would take the budget away from them.
+  let name = workload.name;
+  while (budgets.some((other) => other.namespace === namespace && other.name === name)) name += '-pods';
   const labels = selectorLabels(workload);
   const budget: DisruptionBudget = {
     namespace,
@@ -245,15 +269,15 @@ function newBudget(workload: Workload): Candidate {
     alwaysAllowUnhealthy: true,
   };
   return {
-    title: `a new PodDisruptionBudget for ${name} with maxUnavailable: 1`,
+    title: `a new PodDisruptionBudget for ${workload.name} with maxUnavailable: 1`,
     cost: 1,
-    touches: `budget of ${workload.kind}/${name}`,
+    touches: `budget of ${workload.kind}/${workload.name}`,
     apply: (all) => ({ ...all, budgets: [...all.budgets, budget] }),
-    patch: [
+    patch: () => [
       {
         apiVersion: POLICY,
         kind: 'PodDisruptionBudget',
-        metadata: metadataOf(workload),
+        metadata: metadataOf(budget),
         spec: {
           maxUnavailable: 1,
           unhealthyPodEvictionPolicy: 'AlwaysAllow',
@@ -275,7 +299,7 @@ function forBudget(manifests: Manifests, budget: DisruptionBudget): Candidate[] 
       ...all,
       budgets: all.budgets.map((other) => (isSame(other, budget) ? edit(other) : other)),
     }),
-    patch: [{ apiVersion: POLICY, kind: 'PodDisruptionBudget', metadata: metadataOf(budget), spec }],
+    patch: () => [{ apiVersion: POLICY, kind: 'PodDisruptionBudget', metadata: metadataOf(budget), spec }],
   });
   const found: Candidate[] = [];
   if (budget.maxUnavailable?.percent !== false || budget.maxUnavailable.value !== 1) {
@@ -314,8 +338,9 @@ function forBudget(manifests: Manifests, budget: DisruptionBudget): Candidate[] 
       cost: 1,
       touches: id,
       apply: (all) => ({ ...all, budgets: all.budgets.filter((other) => !isSame(other, budget)) }),
-      patch: [
-        { $patch: 'delete', apiVersion: POLICY, kind: 'PodDisruptionBudget', metadata: metadataOf(budget) },
+      patch: () => [],
+      steps: [
+        `Remove ${id} from the manifests and run ${kubectl('delete', { ...budget, kind: 'PodDisruptionBudget' })}.`,
       ],
     });
   }
@@ -333,6 +358,11 @@ function selects(budget: DisruptionBudget, workload: Workload): boolean {
   return budget.namespace === workload.namespace && matches(budget.selector, workload.template.labels);
 }
 
+function kubectl(verb: string, object: { kind: string; namespace: string; name: string }): string {
+  const { kind, namespace, name } = object;
+  return `\`kubectl ${verb} ${kind.toLowerCase()}/${name}${namespace === 'default' ? '' : ` -n ${namespace}`}\``;
+}
+
 function metadataOf({ namespace, name }: { namespace: string; name: string }) {
   return namespace === 'default' ? { name } : { name, namespace };
 }
@@ -340,6 +370,18 @@ function metadataOf({ namespace, name }: { namespace: string; name: string }) {
 /** An unusual selector without `matchLabels` leaves only the labels of the pods. */
 function selectorLabels({ selectorLabels: own, template }: Workload): Labels {
   return Object.keys(own).length > 0 ? own : template.labels;
+}
+
+function termYaml(term: Omit<PodAffinityTerm, 'weight'>): object {
+  const { topologyKey, selector, namespaces, namespaceSelector, matchLabelKeys, mismatchLabelKeys } = term;
+  return {
+    topologyKey,
+    ...(selector ? { labelSelector: selectorYaml(selector) } : {}),
+    ...(namespaces?.length ? { namespaces } : {}),
+    ...(namespaceSelector ? { namespaceSelector: selectorYaml(namespaceSelector) } : {}),
+    ...(matchLabelKeys.length > 0 ? { matchLabelKeys } : {}),
+    ...(mismatchLabelKeys.length > 0 ? { mismatchLabelKeys } : {}),
+  };
 }
 
 function selectorYaml(selector: SpreadConstraint['selector']): object {

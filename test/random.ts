@@ -1,5 +1,7 @@
 import { Random } from '../conformance/generate.ts';
 import { Allowance } from '../src/check/allowance.ts';
+import { completeOptions } from '../src/check/options.ts';
+import { Runner } from '../src/check/run.ts';
 import { GroupSearch } from '../src/check/ways.ts';
 import { parseClusterFile, ZONE, HOSTNAME } from '../src/manifest/cluster.ts';
 import type { Manifests, NodeSpec } from '../src/manifest/types.ts';
@@ -26,6 +28,8 @@ export interface CaseShape {
   cpu: () => number | null;
   nodes: [number, number];
   workloads: [number, number];
+  /** Probability of a service over all workloads. */
+  shared: number;
 }
 
 /** Small manifests on a small cluster, with rules that tell apart nodes, zones and pods. */
@@ -41,7 +45,7 @@ export function randomCase(random: Random, shape: CaseShape): RandomCase {
   };
   const names = Array.from({ length: random.int(...shape.workloads) }, (_, index) => `w${index}`);
   const objects = names.flatMap((name) => randomWorkload(random, name, shape.classes, cpu !== null));
-  if (names.length > 1 && random.chance(0.7)) {
+  if (names.length > 1 && random.chance(shape.shared)) {
     objects.push({ kind: 'Service', metadata: { name: 'all' }, spec: { selector: { team: 'a' } } });
   }
   const events = new Set(EVENT_KINDS.filter(() => random.chance(0.6)));
@@ -115,24 +119,47 @@ function randomWorkload(random: Random, name: string, classes: number, isSized: 
 }
 
 /** Fewest events for each property that can break, as sorted lines; `null` when there are too many states. */
-export function fullAnswer({ manifests, nodes, options }: RandomCase, maxStates: number): string[] | null {
+export type Answer = string[] | null;
+
+/** From one search of everything on the full cluster. It has no line when the workloads cannot start. */
+export function fullAnswer({ manifests, nodes, options }: RandomCase, maxStates: number): Answer {
   const stepper = new Stepper(compileWorld(manifests, nodes, options));
   stepper.filter = { events: true, controllersFirst: true, preferredNodes: false };
   const start = initialStates(stepper, (states) => states < maxStates);
   if (!start.complete) return null;
   const limits = { maxStates, maxEvents: options.budget, traps: true, stopAtFirst: false };
   const { violations, complete } = new Search(stepper, limits).run(start.states);
-  return complete ? linesOf(violations) : null;
+  return complete ? linesOf(violations.map((found) => ({ ...found, stepper }))) : null;
 }
 
-/** The same from the search that `check` uses; `null` when the case is not one that it makes smaller. */
-export function reducedAnswer({ manifests, nodes, options }: RandomCase, maxStates: number): string[] | null {
+/** From the simplified cluster; `null` also when the case is not one that the search simplifies. */
+export function reducedAnswer({ manifests, nodes, options }: RandomCase, maxStates: number): Answer {
   if (!reduceCluster(compileWorld(manifests, nodes, options))) return null;
   const allowance = new Allowance(maxStates, 1, () => 0);
-  const { ways } = new GroupSearch(manifests, nodes, { model: options, likelyOnly: false, allowance }).run();
-  return linesOf(ways);
+  const search = new GroupSearch(manifests, nodes, { model: options, likelyOnly: false, allowance });
+  const { ways, complete } = search.run();
+  return complete ? linesOf(ways) : null;
 }
 
-export function linesOf(found: { property: Property; events: number }[]): string[] {
-  return found.map(({ property, events }) => `${JSON.stringify(property)} after ${events}`).sort();
+/** From searches of the groups of workloads one by one; `null` also when something cannot start. */
+export function groupedAnswer({ manifests, nodes, options }: RandomCase, maxStates: number): Answer {
+  const allowance = new Allowance(maxStates, 1, () => 0);
+  const runner = new Runner(nodes, completeOptions({ model: options, placement: 'any' }), allowance);
+  const { found, blocked, unfinished } = runner.run(manifests);
+  return blocked.length + unfinished.length > 0 ? null : linesOf(found.flatMap(({ ways }) => ways));
+}
+
+function linesOf(found: { property: Property; events: number; stepper: Stepper }[]): string[] {
+  const fewest = new Map<string, number>();
+  for (const { property, events, stepper } of found) {
+    const { services, workloads } = stepper.world;
+    const name =
+      property.kind === 'outage'
+        ? `outage of ${services[property.service]!.spec.name}`
+        : property.kind === 'stuck-workload'
+          ? `stuck ${workloads[property.workload]!.spec.name}`
+          : 'stuck drain';
+    fewest.set(name, Math.min(events, fewest.get(name) ?? Infinity));
+  }
+  return [...fewest].map(([name, events]) => `${name} after ${events}`).sort();
 }

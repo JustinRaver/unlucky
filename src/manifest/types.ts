@@ -84,6 +84,8 @@ export interface Workload {
   /** False when the manifest leaves `spec.replicas` out, so that `kubectl apply` does not touch it. */
   replicasInManifest: boolean;
   template: PodTemplate;
+  /** The template of the pods that already run, while a changed manifest is applied. */
+  oldTemplate?: PodTemplate;
   /** `matchLabels` of the selector; empty for a Pod. */
   selectorLabels: Labels;
   minReadySeconds: number;

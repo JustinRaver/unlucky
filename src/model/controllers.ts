@@ -236,8 +236,6 @@ function scheduleSteps(stepper: Stepper): void {
   let done = false;
   stepper.eachPodGroup((pod, index) => {
     if (done || codec.phase(pod) !== Phase.Unscheduled) return;
-    // Without constraints between pods the order in which they are placed changes nothing.
-    done = filter.controllersFirst && !filter.preferredNodes && !world.constrainedPlacement;
     const kind = codec.kind(pod);
     let nodes = scheduler.feasibleNodes(current, kind);
     const pinned = stepper.pinnedNode(pod);
@@ -246,6 +244,8 @@ function scheduleSteps(stepper: Stepper): void {
       preemptSteps(stepper, pod, index);
       return;
     }
+    // Without constraints between pods the order in which they are placed changes nothing.
+    done = filter.controllersFirst && !filter.preferredNodes && !world.constrainedPlacement;
     if (world.pools.length > 0) nodes = nodes.filter((node) => stepper.isDistinct(node));
     if (filter.preferredNodes) nodes = preferredNodes(world, codec, current, kind, nodes);
     for (const node of nodes) {

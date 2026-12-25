@@ -48,7 +48,7 @@ function manifests(replicas: number, placement: Placement): string {
 
 function measure(replicas: number, nodes: number, placement: Placement): void {
   const parsed = parseManifests([{ name: 'bench', text: manifests(replicas, placement) }]);
-  const options = { model: DEFAULT_OPTIONS, maxStates: MAX_STATES, likelyOnly: false };
+  const options = { model: DEFAULT_OPTIONS, maxStates: MAX_STATES, placement: 'any' as const };
   const { verdict, bounds, findings } = check(parsed, defaultNodes(nodes, 3), options, {
     now: () => performance.now(),
   });
