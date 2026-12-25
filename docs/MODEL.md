@@ -88,7 +88,21 @@ unlucky prints a note for each field in your manifests that it does not know. By
 server, controller manager and scheduler through [kwok](https://kwok.sigs.k8s.io), waits after every event until
 the control plane is idle, and checks that the real state is one of those that the model allows.
 
-RESULTS
+Result of `node conformance/run.ts --from 1 --cases 1200` on Kubernetes v1.36.1:
+
+|                                                              |       |
+| ------------------------------------------------------------ | ----: |
+| Random cases                                                 | 1,200 |
+| Settled states compared                                      | 5,951 |
+| Cases that agree                                             | 1,187 |
+| ... of these also without `--races`, the default of a search | 1,161 |
+| Cases with a known difference, see below                     |     9 |
+| Cases with another difference                                |     0 |
+| Cases too large to follow all states                         |     4 |
+
+These seeds also served to find and fix mistakes in the model. When the seeds 401 to 800 ran for the first time,
+3 of 398 cases differed: two were mistakes that are fixed now, one was a known difference. The comparison checks
+where the controllers come to rest, not the states between, and the cases are small: 2 to 4 nodes and 4 events.
 
 ### Known differences
 
