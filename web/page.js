@@ -139,6 +139,7 @@ async function search() {
   const { title, parts, showFixes, waitForFixes } = showReport(found, {
     onObject: showLine,
     onApply: applyFix,
+    onDeeper: allowEvents,
   });
   show(title, [...parts, showCommands(yaml, options, found.report.findings.length > 0)], true);
   if (found.report.findings.length === 0) return;
@@ -194,10 +195,15 @@ async function applyFix(patch) {
   const before = editor.text;
   const { yaml, text } = await ask({ yaml: before, patch });
   if (yaml === undefined) return showProblem({ problem: 'bug', text });
+  leaveExample();
   editor.text = yaml;
   editor.mark(changedLines(before, yaml));
   editor.show();
-  leaveExample();
+  search();
+}
+
+function allowEvents(amount) {
+  form.elements.budget.value = amount;
   search();
 }
 
@@ -289,18 +295,11 @@ share.addEventListener('click', async () => {
   setTimeout(() => (share.textContent = 'Copy link'), 1500);
 });
 
+const nameOfExample = (id) => id.replace(/^\d+-/, '').replaceAll('-', ' ');
+
 select.replaceChildren(
-  ...examples.map(({ id }) =>
-    element(
-      'option',
-      { value: id },
-      id
-        .replace(/^\d+-/, '')
-        .replace(/^\w/, (letter) => letter.toUpperCase())
-        .replaceAll('-', ' '),
-    ),
-  ),
-  element('option', { value: OWN }, 'Your own'),
+  ...examples.map(({ id }) => element('option', { value: id }, `Example: ${nameOfExample(id)}`)),
+  element('option', { value: OWN }, 'Your own manifests'),
 );
 select.addEventListener('change', () => choose(select.value));
 form.addEventListener('input', searchSoon);

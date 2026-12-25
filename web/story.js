@@ -3,6 +3,7 @@ const SVG = 'http://www.w3.org/2000/svg';
 const COLOURS = 5;
 /** A wider cluster shows only the nodes that have a part in the story. */
 const MOST_NODES = 8;
+const MOST_EVENTS = 4;
 
 export function element(tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
@@ -267,6 +268,16 @@ function legend(pictures, workloads, colourOf, hidden) {
 
 // ---- findings and fixes ----
 
+/** Keeps a comma or a full stop beside the name before it. */
+const NO_BREAK = '\u2060';
+
+const nameList = (names, withLinks) =>
+  element(
+    'ul',
+    { class: 'all-names' },
+    names.map((name) => element('li', {}, withLinks(name))),
+  );
+
 /** Services with a single pod share one story: the first of them stands for all. */
 function groupFindings(findings) {
   const alone = findings.filter(({ onePod }) => onePod);
@@ -284,10 +295,10 @@ function findLines(objects) {
   return lines;
 }
 
-/** `onObject` gets the line of an object that a sentence names, `onApply` the patch of a fix. */
+/** `onObject` gets the line of an object that a sentence names, `onApply` a patch, `onDeeper` a number of events. */
 export function showReport(
   { report, headlines, pictures, objects, notes, unfinished },
-  { onObject, onApply },
+  { onObject, onApply, onDeeper },
 ) {
   const { findings, verdict, covered, checked } = report;
   const lineOf = findLines(objects);
@@ -298,31 +309,39 @@ export function showReport(
   function withLinks(text) {
     return text.split(/((?:[A-Z][A-Za-z]+)\/[\w.-]*\w)/).map((part, index) => {
       const line = index % 2 ? lineOf.get(part) : undefined;
-      return line
-        ? element('button', { type: 'button', class: 'name', onclick: () => onObject(line) }, breakable(part))
-        : part;
+      if (line) {
+        const onclick = () => onObject(line);
+        return element('button', { type: 'button', class: 'name', onclick }, breakable(part));
+      }
+      return part.replace(/^(?=[:,.;)])/, NO_BREAK);
     });
   }
 
-  const titleOf = ({ finding, others }) =>
-    others.length > 0
-      ? `${others.length + 1} services have only one pod. One node failure or one drain takes each of them down.`
-      : headlines[findings.indexOf(finding)];
+  function titleOf({ finding, others }) {
+    if (others.length === 0) return headlines[findings.indexOf(finding)];
+    const all = [finding, ...others];
+    const services = all.filter(({ object }) => object.kind === 'Service').length;
+    const amounts = [
+      [services, 'service'],
+      [all.length - services, 'workload'],
+    ];
+    const names = amounts
+      .filter(([amount]) => amount > 0)
+      .map(([amount, noun]) => `${amount} ${noun}${amount === 1 ? '' : 's'}`);
+    return `${names.join(' and ')} have only one pod. One node failure or one drain takes each of them down.`;
+  }
 
   function tell({ finding, others }) {
     const { trace, why, unlikely, likely } = finding;
     const parts = [];
     if (others.length > 0) {
-      const names = others.flatMap(({ title }) => [', ', ...withLinks(title)]);
       parts.push(
-        element(
-          'p',
-          { class: 'names-of-all' },
-          withLinks(finding.title),
-          names,
-          `. For example ${finding.title}:`,
+        nameList(
+          [finding, ...others].map(({ title }) => title),
+          withLinks,
         ),
       );
+      parts.push(element('p', { class: 'example' }, `For example ${finding.title}:`));
     }
     if (unlikely) parts.push(element('p', {}, `Unlikely: ${unlikely}.`));
     if (trace.steps.length > 0)
@@ -373,9 +392,16 @@ export function showReport(
   const fixes = element('div', { class: 'fixes' });
   const isBroken = verdict === 'broken';
   const groups = groupFindings(findings);
-  const title = isBroken ? titleOf(groups[0]) : verdict === 'holds' ? 'No unlucky day found' : 'Not finished';
+  const isFinished = verdict === 'holds';
+  const title = isBroken
+    ? titleOf(groups[0])
+    : `No unlucky day found${isFinished ? '' : ', but the search is not finished'}`;
+  const deeper = report.bounds.budget + 1;
   const parts = [
     element('div', { class: 'verdict' }, element('h2', {}, title), !isBroken && element('p', {}, covered)),
+    isFinished &&
+      deeper <= MOST_EVENTS &&
+      element('button', { type: 'button', onclick: () => onDeeper(deeper) }, `Allow ${deeper} events`),
     ...(isBroken ? tell(groups[0]) : []),
     fixes,
     ...groups.slice(isBroken ? 1 : 0).map(fold),
@@ -433,12 +459,9 @@ function showFix(group, isOneOfMany, withLinks, onApply) {
     element('section', { class: 'fix' }, element('h3', {}, title), ...parts);
   const everyName =
     group.length > 1 &&
-    element(
-      'p',
-      {},
-      'For ',
-      group.flatMap(({ workloads }, index) => [index > 0 && ', ', ...withLinks(workloads.join(', '))]),
-      '.',
+    nameList(
+      group.flatMap(({ workloads }) => workloads),
+      withLinks,
     );
   if (changes === null) {
     const reason = complete

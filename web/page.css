@@ -151,9 +151,6 @@ footer {
 .bar select {
   flex: 1;
 }
-.bar label {
-  color: var(--soft);
-}
 
 button,
 select,
@@ -399,15 +396,30 @@ button.primary:hover {
   line-height: 1.25;
   font-weight: 650;
 }
+.verdict + button {
+  margin-top: 14px;
+}
 .verdict p {
   max-width: 62ch;
   margin-top: 6px;
   color: var(--soft);
 }
-.names-of-all {
-  margin-top: 8px;
+.all-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 14px;
+  list-style: none;
+}
+.example {
+  margin-top: 16px;
   color: var(--soft);
-  font-size: 15px;
+  font-size: 14px;
+}
+.example + .table {
+  margin-top: 8px;
 }
 .message {
   margin-top: 12px;
@@ -454,7 +466,8 @@ button.name:hover {
 
 .table {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) repeat(var(--nodes), minmax(48px, 56px)) auto;
+  grid-template-columns: minmax(180px, 1fr) repeat(var(--nodes), minmax(44px, var(--widest))) auto;
+  --widest: 56px;
   margin-top: 20px;
   font-size: 14px;
   line-height: 1.45;
@@ -467,6 +480,9 @@ button.name:hover {
 .table .what {
   padding: 9px 16px 9px 0;
   overflow-wrap: anywhere;
+}
+.table.many {
+  --widest: 46px;
 }
 .zones > *,
 .names > * {
@@ -683,12 +699,12 @@ button.name:hover {
   font-size: 1.0625rem;
   font-weight: 650;
 }
-.fix ul,
+.fix ul:not(.all-names),
 .fix ol {
   margin-top: 8px;
   padding-left: 18px;
 }
-.fix ul li {
+.fix ul:not(.all-names) li {
   font-weight: 600;
 }
 .fix p {
@@ -804,9 +820,6 @@ footer p {
   .bar {
     flex-wrap: wrap;
     padding-left: 8px;
-  }
-  .bar label[for] {
-    display: none;
   }
   .bar select {
     flex: 1 0 100%;
