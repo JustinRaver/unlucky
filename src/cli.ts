@@ -62,6 +62,11 @@ function render(report: Report, args: Arguments): string {
   return renderText(report, { color, verbose: args.verbose, all: args.all, ...(width ? { width } : {}) });
 }
 
+// Somebody who reads only the start, such as `head`, closes the pipe; the exit code stays what it is.
+process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+  if (error.code !== 'EPIPE') throw error;
+});
+
 try {
   process.exitCode = await main();
 } catch (error) {

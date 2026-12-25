@@ -89,7 +89,8 @@ before somebody paused it.
   ever have on a node, also during rollouts and after failures. If that bound always leaves the pod a node, the others
   cannot make it wait. The argument is in [`src/model/capacity.ts`](../src/model/capacity.ts).
 - One influence stays between groups: a drain that a pod of one group blocks for ever keeps the node closed for the
-  others. Where that can matter, both groups get a search together.
+  others. Where that can matter, both groups get a search together. With `--drains 2` or more, two drains can also wait
+  for each other because of two groups, so the groups that can take part in this are searched together, too.
 - States that differ only in the names of equal nodes or in revision numbers count as one.
 - Controllers act before the scheduler, unless `--races` is on.
 - When no rule tells the nodes of a zone apart, one node stands for all that no event has touched. This keeps

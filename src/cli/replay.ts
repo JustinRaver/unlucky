@@ -9,6 +9,8 @@ import type { Finding } from '../report/types.ts';
 import type { Input } from './input.ts';
 
 const SIGNALS = { SIGINT: 130, SIGTERM: 143 } as const;
+/** What a shell reports for SIGPIPE. */
+const CLOSED_PIPE = 141;
 
 const print = (text: string) => process.stdout.write(`${text}\n`);
 
@@ -19,13 +21,14 @@ export async function replayAll(input: Input, options: SearchOptions): Promise<n
   }
   let isStopped = false;
   const stopped = new Promise<number>((resolve) => {
-    for (const [signal, code] of Object.entries(SIGNALS)) {
-      process.once(signal, () => {
-        isStopped = true;
-        process.stderr.write(`unlucky: ${signal}, removing the control plane\n`);
-        void KwokCluster.stopAll().then(() => resolve(code));
-      });
-    }
+    const stop = (reason: string, code: number) => {
+      if (isStopped) return;
+      isStopped = true;
+      process.stderr.write(`unlucky: ${reason}, removing the control plane\n`);
+      void KwokCluster.stopAll().then(() => resolve(code));
+    };
+    for (const [signal, code] of Object.entries(SIGNALS)) process.once(signal, () => stop(signal, code));
+    process.stdout.once('error', () => stop('nobody reads the output any more', CLOSED_PIPE));
   });
   // When its cluster goes away, the replay fails; only the signal decides how the command ends then.
   const work = replayEach(input, options).catch((error: unknown) => {
