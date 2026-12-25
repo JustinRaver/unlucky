@@ -1,0 +1,5 @@
+dist
+node_modules
+.cache
+scenarios/**/*.yaml
+package-lock.json

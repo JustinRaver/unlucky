@@ -1,0 +1,264 @@
+import { formatIntOrPercent } from '../manifest/quantity.ts';
+import { resolveFenceposts } from '../model/deployment.ts';
+import { budgetStatus, Eviction, judgeEviction } from '../model/disruption.ts';
+import { readyEndpoints } from '../model/goals.ts';
+import { preferredNodes } from '../model/scoring.ts';
+import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
+import type { Stepper } from '../model/stepper.ts';
+import { isEvent, Step, STEP_NAMES } from '../model/steps.ts';
+import type { ModelWorkload } from '../model/world.ts';
+import type { TraceStep } from '../search/trace.ts';
+import type { StoryStep } from './types.ts';
+
+export function count(amount: number, noun: string): string {
+  return `${amount} ${noun}${amount === 1 ? '' : 's'}`;
+}
+
+export function listOf(items: string[]): string {
+  if (items.length < 2) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
+}
+
+/** Turns steps of the model into sentences. */
+export class Narrator {
+  readonly #stepper: Stepper;
+
+  constructor(stepper: Stepper) {
+    this.#stepper = stepper;
+  }
+
+  tell(before: State, step: TraceStep): StoryStep {
+    return {
+      step: STEP_NAMES[step.step],
+      event: isEvent(step.step),
+      text: this.#sentence(before, step),
+      effects: this.#effects(before, step.after),
+    };
+  }
+
+  nodeName(node: number): string {
+    return this.#stepper.world.nodes[node]!.name;
+  }
+
+  workloadName({ spec }: ModelWorkload): string {
+    return `${spec.kind}/${spec.name}`;
+  }
+
+  /** `db-1` for a pod of a StatefulSet, `a pod of web` for the others; with the version when it matters. */
+  podName(state: State, pod: number): string {
+    const { world, codec } = this.#stepper;
+    const kind = world.kinds[codec.kind(pod)]!;
+    const { spec } = world.workloads[kind.workload]!;
+    if (spec.kind === 'StatefulSet') return `${spec.name}-${kind.ordinal}`;
+    if (spec.kind === 'Pod') return `pod ${spec.name}`;
+    const target = state.head[codec.offset(world.workloads[kind.workload]!) + Word.Target]!;
+    return target === 0 && kind.revision === 0
+      ? `a pod of ${spec.name}`
+      : `a pod of ${spec.name} (version ${kind.revision + 1})`;
+  }
+
+  #effects(before: State, after: State): StoryStep['effects'] {
+    return this.#stepper.world.services.flatMap((service) => {
+      const from = readyEndpoints(this.#stepper, before, service);
+      const to = readyEndpoints(this.#stepper, after, service);
+      if (from === to) return [];
+      const wanted = this.#stepper.world.workloads
+        .filter((workload) => service.kinds[workload.firstKind] === 1)
+        .reduce((total, workload) => total + this.wantedReplicas(after, workload), 0);
+      return [{ service: service.spec.name, before: from, after: to, wanted }];
+    });
+  }
+
+  wantedReplicas(state: State, workload: ModelWorkload): number {
+    if (workload.spec.kind === 'DaemonSet') {
+      return this.#stepper.world.rules[workload.firstKind]!.allowedNodes.reduce((sum, own) => sum + own, 0);
+    }
+    return state.head[this.#stepper.offset(workload) + Word.Replicas]!;
+  }
+
+  #sentence(before: State, { step, subject, detail, victims, after }: TraceStep): string {
+    const { world, codec } = this.#stepper;
+    const workload = () => this.workloadName(world.workloads[subject]!);
+    const pod = () => this.podName(before, subject);
+    const onNode = () => this.nodeName(codec.node(subject));
+    switch (step) {
+      case Step.Rollout:
+        return `you deploy version ${detail + 1} of ${workload()}${this.#resetReplicas(before, after, subject)}`;
+      case Step.BadRollout:
+        return `you deploy version ${detail + 1} of ${workload()}, which never becomes ready`;
+      case Step.Revert:
+        return `you go back to version ${detail + 1} of ${workload()}`;
+      case Step.Drain:
+        return `${this.nodeName(subject)} is drained (kubectl drain)`;
+      case Step.NodeFailure:
+        return `${this.nodeName(subject)} fails`;
+      case Step.ZoneFailure:
+        return `the zone of ${listOf(this.#changedNodes(before, after, NodeFlag.Down))} fails`;
+      case Step.Crash:
+        return `${pod()} on ${onNode()} crashes and starts again`;
+      case Step.ScaleDown:
+      case Step.ScaleUp:
+        return `the autoscaler scales ${workload()} from ${this.wantedReplicas(before, world.workloads[subject]!)} to ${detail}`;
+      case Step.AutoscalerRestores:
+        return `the autoscaler brings ${workload()} back to its minimum of ${detail}`;
+      case Step.SyncDeployment:
+        return this.#resize(before, after, world.workloads[subject]!);
+      case Step.DeletePods:
+        return `the ReplicaSet deletes ${this.#groupPods(before, victims)}`;
+      case Step.CreatePods:
+        return `the ReplicaSet creates ${count(detail, 'pod')}, as far as the quota allows`;
+      case Step.SyncStatefulSet:
+      case Step.SyncDaemonSet:
+        return this.#replacedPods(before, after, world.workloads[subject]!, victims, detail);
+      case Step.Schedule:
+        return `${pod()} is placed on ${this.nodeName(detail)}${this.#unlikelyNode(before, subject, detail)}`;
+      case Step.Preempt:
+        return `there is no room for ${pod()}, so the scheduler evicts ${this.#groupPods(before, victims)}${this.#violatedBudgets(before, victims)}`;
+      case Step.SyncBudget:
+        return `the disruption controller updates the status of PodDisruptionBudget/${world.budgets[subject]!.spec.name}`;
+      case Step.PodStarted:
+        return `${pod()} on ${onNode()} starts, but it is not ready`;
+      case Step.PodReady:
+        return `${pod()} on ${onNode()} is ready`;
+      case Step.PodAvailable:
+        return `${pod()} on ${onNode()} has been ready for minReadySeconds`;
+      case Step.PodGone:
+        return `${pod()} on ${onNode()} has stopped`;
+      case Step.Evict:
+        return `the drain evicts ${pod()}: ${this.#evictionReason(before, subject)}`;
+      case Step.DrainDone:
+        return `${this.nodeName(subject)} is empty; the drain is complete${world.options.drainedNodesReturn ? ' and the node takes pods again' : ''}`;
+      case Step.NodeDetected:
+        return `after about 50 seconds Kubernetes marks ${listOf(this.#changedNodes(before, after, NodeFlag.Detected))} as NotReady`;
+      case Step.TaintEviction:
+        return `${detail} seconds later Kubernetes deletes ${this.#groupPods(before, victims)}; a budget does not stop this`;
+      case Step.NodeBack:
+        return `${listOf(this.#changedNodes(before, after, NodeFlag.Down))} comes back`;
+    }
+  }
+
+  #resetReplicas(before: State, after: State, subject: number): string {
+    const workload = this.#stepper.world.workloads[subject]!;
+    const from = this.wantedReplicas(before, workload);
+    const to = this.wantedReplicas(after, workload);
+    return from === to
+      ? ''
+      : `; the manifest says replicas: ${to}, so the ${from} of the autoscaler are gone`;
+  }
+
+  #changedNodes(before: State, after: State, flag: number): string[] {
+    const { world, codec } = this.#stepper;
+    return world.nodes.flatMap((node, n) => {
+      const at = codec.layout.node + n;
+      return ((before.head[at]! ^ after.head[at]!) & flag) !== 0 ? [node.name] : [];
+    });
+  }
+
+  #resize(before: State, after: State, workload: ModelWorkload): string {
+    const { world } = this.#stepper;
+    const at = this.#stepper.offset(workload) + Word.Spec;
+    const changes: string[] = [];
+    for (let revision = 0; revision < world.revisions; revision++) {
+      const from = before.head[at + revision]!;
+      const to = after.head[at + revision]!;
+      if (from !== to) changes.push(`version ${revision + 1} from ${from} to ${to}`);
+    }
+    if (changes.length === 0) return `the Deployment controller updates its notes on ${workload.spec.name}`;
+    return `the Deployment controller scales ${listOf(changes)} (${this.limits(before, workload)})`;
+  }
+
+  limits(state: State, { spec, ...workload }: ModelWorkload): string {
+    if (spec.strategy === 'Recreate') return 'strategy Recreate';
+    const replicas = this.wantedReplicas(state, { spec, ...workload });
+    const [surge, unavailable] = resolveFenceposts(spec, replicas);
+    const surgeText = formatIntOrPercent(spec.maxSurge);
+    const unavailableText = formatIntOrPercent(spec.maxUnavailable);
+    const shown = (text: string, value: number) => (text === String(value) ? text : `${text} = ${value}`);
+    return `maxSurge ${shown(surgeText, surge)}, maxUnavailable ${shown(unavailableText, unavailable)}`;
+  }
+
+  #replacedPods(
+    before: State,
+    after: State,
+    workload: ModelWorkload,
+    victims: number[],
+    created: number,
+  ): string {
+    const parts: string[] = [];
+    if (created > 0) {
+      const { codec, world } = this.#stepper;
+      const names: string[] = [];
+      for (let i = 0; i < after.count; i++) {
+        const pod = after.pods[i]!;
+        const isNew = codec.phase(pod) === Phase.Unscheduled || codec.phase(pod) === Phase.Bound;
+        if (world.kinds[codec.kind(pod)]!.workload !== workload.index || !isNew) continue;
+        if (before.pods.subarray(0, before.count).includes(pod)) continue;
+        names.push(this.podName(after, pod));
+      }
+      parts.push(`creates ${listOf([...new Set(names)])}`);
+    }
+    if (victims.length > 0) parts.push(`deletes ${this.#groupPods(before, victims)}`);
+    return `the ${workload.spec.kind} controller ${parts.join(' and ')}`;
+  }
+
+  #groupPods(state: State, pods: number[]): string {
+    const { codec } = this.#stepper;
+    const groups = new Map<string, number>();
+    for (const pod of pods) {
+      const node = codec.phase(pod) === Phase.Unscheduled ? -1 : codec.node(pod);
+      const place = node < 0 ? ' that had no node yet' : ` on ${this.nodeName(node)}`;
+      const text = `${this.podName(state, pod)}${place}`;
+      groups.set(text, (groups.get(text) ?? 0) + 1);
+    }
+    return listOf(
+      [...groups].map(([text, amount]) => (amount === 1 ? text : text.replace(/^a pod/, `${amount} pods`))),
+    );
+  }
+
+  #unlikelyNode(state: State, pod: number, node: number): string {
+    const likely = this.likelyNodes(state, pod);
+    if (likely.includes(node)) return '';
+    return ` (possible, but the scheduler would rather take ${likely.map((n) => this.nodeName(n)).join(' or ')})`;
+  }
+
+  likelyNodes(state: State, pod: number): number[] {
+    const { world, codec, scheduler } = this.#stepper;
+    const kind = codec.kind(pod);
+    return preferredNodes(world, codec, state, kind, scheduler.feasibleNodes(state, kind));
+  }
+
+  #violatedBudgets(before: State, victims: number[]): string {
+    const { world, codec } = this.#stepper;
+    const names = world.budgets.flatMap((budget) => {
+      const hit = victims.filter((pod) => budget.kinds[codec.kind(pod)] === 1).length;
+      const allowed = budgetStatus(world, codec, before, budget).disruptionsAllowed;
+      return hit > allowed ? [`PodDisruptionBudget/${budget.spec.name}`] : [];
+    });
+    return names.length === 0
+      ? ''
+      : `, although ${listOf(names)} does not allow it: preemption only tries to respect budgets`;
+  }
+
+  #evictionReason(state: State, pod: number): string {
+    const { world, codec } = this.#stepper;
+    const budgets = world.budgetsOfKind[codec.kind(pod)]!.map((index) => world.budgets[index]!);
+    const seen = (index: number) => budgetStatus(world, codec, state, budgets[index]!);
+    this.#stepper.current.copyFrom(state);
+    const verdict = judgeEviction(codec.phase(pod), budgets, (budget) => this.#stepper.budgetSeen(budget));
+    switch (verdict) {
+      case Eviction.NoBudget:
+        return 'no PodDisruptionBudget selects it';
+      case Eviction.NotRunning:
+        return 'it does not run yet, so budgets do not count';
+      case Eviction.Unhealthy:
+        return `it is not ready, so PodDisruptionBudget/${budgets[0]!.spec.name} lets it go`;
+      default: {
+        const { currentHealthy, desiredHealthy } = seen(0);
+        const stale = seen(0).disruptionsAllowed === 0;
+        return stale
+          ? `the status of PodDisruptionBudget/${budgets[0]!.spec.name} is some milliseconds old and still allows it`
+          : `PodDisruptionBudget/${budgets[0]!.spec.name} asks for ${desiredHealthy} healthy pods and there are ${currentHealthy}`;
+      }
+    }
+  }
+}

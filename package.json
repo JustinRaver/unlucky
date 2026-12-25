@@ -1,0 +1,52 @@
+{
+  "name": "unlucky",
+  "version": "0.1.0",
+  "description": "Finds the shortest sequence of ordinary events that takes your Kubernetes service down, and proves it on a real control plane.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "unlucky": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/engine.d.ts",
+      "default": "./dist/engine.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JustinRaver/unlucky.git"
+  },
+  "keywords": [
+    "kubernetes",
+    "model-checking",
+    "availability",
+    "poddisruptionbudget",
+    "kwok"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test 'test/*.test.ts'",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  }
+}

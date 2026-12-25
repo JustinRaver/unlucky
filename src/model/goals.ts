@@ -1,0 +1,51 @@
+import { NodeFlag, Phase, type State, Word } from './state.ts';
+import type { Stepper } from './stepper.ts';
+import type { ModelService, ModelWorkload } from './world.ts';
+
+/** Pods that really answer: ready, and on a machine that runs. */
+export function readyEndpoints({ codec }: Stepper, state: State, service: ModelService): number {
+  let ready = 0;
+  for (let i = 0; i < state.count; i++) {
+    const pod = state.pods[i]!;
+    const phase = codec.phase(pod);
+    if (phase !== Phase.Ready && phase !== Phase.Available) continue;
+    if (service.kinds[codec.kind(pod)] === 0) continue;
+    if ((state.head[codec.layout.node + codec.node(pod)]! & NodeFlag.Down) === 0) ready++;
+  }
+  return ready;
+}
+
+export function isDraining({ world, codec }: Stepper, state: State): boolean {
+  for (let node = 0; node < world.nodes.length; node++) {
+    if (state.head[codec.layout.node + node]! & NodeFlag.Draining) return true;
+  }
+  return false;
+}
+
+export function hasBrokenTarget({ codec }: Stepper, state: State, workload: ModelWorkload): boolean {
+  const at = codec.offset(workload);
+  return (state.head[at + Word.Broken]! & (1 << state.head[at + Word.Target]!)) !== 0;
+}
+
+/** Every wanted pod exists in the wanted version and is available, and nothing else is left. */
+export function hasWantedState(stepper: Stepper, state: State, workload: ModelWorkload): boolean {
+  const { world, codec } = stepper;
+  const at = codec.offset(workload);
+  const target = state.head[at + Word.Target]!;
+  const { kind: workloadKind, partition, strategy } = workload.spec;
+  let available = 0;
+  for (let i = 0; i < state.count; i++) {
+    const pod = state.pods[i]!;
+    const kind = world.kinds[codec.kind(pod)]!;
+    if (kind.workload !== workload.index) continue;
+    if (codec.phase(pod) !== Phase.Available) return false;
+    const mayBeOld = strategy === 'OnDelete' || (workloadKind === 'StatefulSet' && kind.ordinal < partition);
+    if (kind.revision !== target && !mayBeOld) return false;
+    available++;
+  }
+  // The controller fills every node that it can; which nodes these are changes with the cluster.
+  if (workloadKind === 'DaemonSet') return true;
+  const replicas = state.head[at + Word.Replicas]!;
+  if (workload.autoscaler && replicas < workload.autoscaler.minReplicas) return false;
+  return available === replicas;
+}

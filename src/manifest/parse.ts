@@ -1,0 +1,265 @@
+import { isMap, isSeq, LineCounter, parseAllDocuments, type Node as YamlNode } from 'yaml';
+import { asArray, asChoice, asCount, asRecord, asStringMap, type Json, type JsonRecord } from './access.ts';
+import { InputError } from './errors.ts';
+import { findUnknownFields, KINDS_NOT_MODELLED, KNOWN_FIELDS } from './fields.ts';
+import { parseNode } from './cluster.ts';
+import { parsePodTemplate } from './pod.ts';
+import { parseIntOrPercent, parseResource } from './quantity.ts';
+import { matches, parseLabelSelector } from './selector.ts';
+import type { Manifests, Workload, WorkloadKind } from './types.ts';
+
+export interface SourceFile {
+  name: string;
+  text: string;
+}
+
+interface SourceObject {
+  json: JsonRecord;
+  source: string;
+  line: number;
+}
+
+const WORKLOAD_KINDS: readonly string[] = ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Pod'];
+
+export function parseManifests(files: SourceFile[]): Manifests {
+  const manifests: Manifests = {
+    workloads: [],
+    services: [],
+    budgets: [],
+    autoscalers: [],
+    quotas: [],
+    priorityClasses: [],
+    namespaces: new Map(),
+    nodes: [],
+    notes: [],
+    skippedKinds: new Map(),
+  };
+  for (const file of files) {
+    for (const object of readObjects(file)) addObject(manifests, object);
+  }
+  rejectDuplicates(manifests);
+  return manifests;
+}
+
+function readObjects(file: SourceFile): SourceObject[] {
+  const lines = new LineCounter();
+  const objects: SourceObject[] = [];
+  for (const document of parseAllDocuments(file.text, { lineCounter: lines, prettyErrors: true })) {
+    const problem = document.errors?.[0];
+    if (problem) throw new InputError(`${file.name}: ${problem.message}`);
+    const lineOf = (node: YamlNode | null) => lines.linePos(node?.range?.[0] ?? 0).line;
+    const json = document.toJS() as Json;
+    if (json === null) continue;
+    if (typeof json !== 'object') throw new InputError(`${file.name}: a document is not a Kubernetes object`);
+    if (Array.isArray(json) || !json.kind) {
+      throw new InputError(
+        `${file.name}:${lineOf(document.contents)}: a document has no "kind"; is it a manifest?`,
+      );
+    }
+    if (!String(json.kind).endsWith('List') || !Array.isArray(json.items)) {
+      objects.push({ json, source: file.name, line: lineOf(document.contents) });
+      continue;
+    }
+    const items = isMap(document.contents) ? document.contents.get('items', true) : null;
+    json.items.forEach((item, index) => {
+      const node = isSeq(items) ? (items.items[index] as YamlNode) : null;
+      objects.push({ json: asRecord(item, file.name), source: file.name, line: lineOf(node) });
+    });
+  }
+  return objects;
+}
+
+function addObject(manifests: Manifests, { json, source, line }: SourceObject): void {
+  const kind = String(json.kind ?? '');
+  const metadata = asRecord(json.metadata, `${source}: metadata`);
+  const name = String(metadata.name ?? metadata.generateName ?? '');
+  const namespace = String(metadata.namespace ?? 'default');
+  const label = `${kind}/${name}`;
+  if (!KNOWN_FIELDS[kind]) {
+    manifests.skippedKinds.set(kind, (manifests.skippedKinds.get(kind) ?? 0) + 1);
+    const reason = KINDS_NOT_MODELLED[kind];
+    if (reason) manifests.notes.push({ object: label, path: '', reason, source });
+    return;
+  }
+  if (!name) throw new InputError(`${source}:${line}: ${kind} without metadata.name`);
+  for (const note of findUnknownFields(kind, json)) manifests.notes.push({ object: label, source, ...note });
+
+  const spec = asRecord(json.spec, `${label} spec`);
+  const base = { namespace, name, source, line };
+  const at = `${label} spec`;
+  switch (kind) {
+    case 'Service': {
+      const selector = asStringMap(spec.selector, `${at}.selector`);
+      // Without a selector somebody else manages the endpoints.
+      if (Object.keys(selector).length > 0) manifests.services.push({ ...base, selector });
+      return;
+    }
+    case 'PodDisruptionBudget':
+      manifests.budgets.push({
+        ...base,
+        selector: parseLabelSelector(spec.selector, `${at}.selector`),
+        minAvailable: optional(spec.minAvailable, (value) => parseIntOrPercent(value, `${at}.minAvailable`)),
+        maxUnavailable: optional(spec.maxUnavailable, (value) =>
+          parseIntOrPercent(value, `${at}.maxUnavailable`),
+        ),
+        alwaysAllowUnhealthy:
+          asChoice(
+            spec.unhealthyPodEvictionPolicy,
+            ['IfHealthyBudget', 'AlwaysAllow'],
+            'IfHealthyBudget',
+            `${at}.unhealthyPodEvictionPolicy`,
+          ) === 'AlwaysAllow',
+      });
+      return;
+    case 'HorizontalPodAutoscaler': {
+      const target = asRecord(spec.scaleTargetRef, `${at}.scaleTargetRef`);
+      const minReplicas = asCount(spec.minReplicas, 1, `${at}.minReplicas`);
+      const maxReplicas = asCount(spec.maxReplicas, 0, `${at}.maxReplicas`);
+      if (maxReplicas < minReplicas) throw new InputError(`${at}: maxReplicas is less than minReplicas`);
+      manifests.autoscalers.push({
+        ...base,
+        targetKind: String(target.kind ?? ''),
+        targetName: String(target.name ?? ''),
+        minReplicas,
+        maxReplicas,
+      });
+      return;
+    }
+    case 'ResourceQuota':
+      manifests.quotas.push({
+        ...base,
+        hard: parseQuota(asRecord(spec.hard, `${at}.hard`), manifests, base),
+      });
+      return;
+    case 'PriorityClass':
+      manifests.priorityClasses.push({
+        name,
+        value: Number(json.value ?? 0),
+        globalDefault: json.globalDefault === true,
+        preemptionPolicy: asChoice(
+          json.preemptionPolicy,
+          ['PreemptLowerPriority', 'Never'],
+          'PreemptLowerPriority',
+          label,
+        ),
+      });
+      return;
+    case 'Namespace':
+      manifests.namespaces.set(name, {
+        'kubernetes.io/metadata.name': name,
+        ...asStringMap(metadata.labels, label),
+      });
+      return;
+    case 'Node':
+      manifests.nodes.push(parseNode(json));
+      return;
+  }
+  if (WORKLOAD_KINDS.includes(kind)) {
+    manifests.workloads.push(parseWorkload(kind as WorkloadKind, base, metadata, spec, at));
+  }
+}
+
+function parseQuota(
+  hard: JsonRecord,
+  manifests: Manifests,
+  { name, source }: { name: string; source: string },
+): Record<string, number> {
+  const known: Record<string, number> = {};
+  for (const [key, amount] of Object.entries(hard)) {
+    const resource = key === 'count/pods' ? 'pods' : key.replace(/^requests\./, '');
+    if (resource === 'pods' || resource === 'cpu' || resource === 'memory') {
+      const parsed = parseResource(resource, amount, `ResourceQuota/${name} ${key}`);
+      known[resource] = Math.min(known[resource] ?? Infinity, parsed);
+    } else {
+      manifests.notes.push({
+        object: `ResourceQuota/${name}`,
+        path: `spec.hard.${key}`,
+        reason: 'the model knows quotas only for pods and for requests of cpu and memory',
+        source,
+      });
+    }
+  }
+  return known;
+}
+
+function parseWorkload(
+  kind: WorkloadKind,
+  base: { namespace: string; name: string; source: string; line: number },
+  metadata: JsonRecord,
+  spec: JsonRecord,
+  at: string,
+): Workload {
+  const bare = kind === 'Pod';
+  const template = bare ? { metadata, spec } : asRecord(spec.template, `${at}.template`);
+  const templateSpec = asRecord(template.spec as Json, `${at}.template.spec`);
+  if (asArray(templateSpec.containers, `${at}.containers`).length === 0) {
+    throw new InputError(`${base.source}:${base.line}: ${at.replace(' spec', '')} has no containers`);
+  }
+  const pod = parsePodTemplate(
+    asRecord(template.metadata as Json, `${at}.template.metadata`),
+    templateSpec,
+    at,
+  );
+  if (!bare) {
+    const selector = parseLabelSelector(spec.selector, `${at}.selector`);
+    if (!matches(selector, pod.labels) || selector!.length === 0) {
+      throw new InputError(
+        `${base.source}:${base.line}: ${at}.selector does not match the labels of the pod template`,
+      );
+    }
+  }
+  const strategy = asRecord(spec[kind === 'Deployment' ? 'strategy' : 'updateStrategy'], `${at}.strategy`);
+  const rolling = asRecord(strategy.rollingUpdate, `${at}.rollingUpdate`);
+  // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/apis/apps/v1/defaults.go
+  const [surge, unavailable] = kind === 'Deployment' ? ['25%', '25%'] : [0, 1];
+  return {
+    ...base,
+    kind,
+    replicas: bare ? 1 : asCount(spec.replicas, 1, `${at}.replicas`),
+    replicasInManifest: spec.replicas !== undefined && spec.replicas !== null,
+    template: pod,
+    minReadySeconds: asCount(spec.minReadySeconds, 0, `${at}.minReadySeconds`),
+    strategy:
+      kind === 'Deployment'
+        ? asChoice(strategy.type, ['RollingUpdate', 'Recreate'], 'RollingUpdate', `${at}.strategy.type`)
+        : kind === 'StatefulSet' || kind === 'DaemonSet'
+          ? asChoice(
+              strategy.type,
+              ['RollingUpdate', 'OnDelete'],
+              'RollingUpdate',
+              `${at}.updateStrategy.type`,
+            )
+          : 'None',
+    maxSurge: parseIntOrPercent(rolling.maxSurge ?? surge, `${at}.maxSurge`),
+    maxUnavailable: parseIntOrPercent(rolling.maxUnavailable ?? unavailable, `${at}.maxUnavailable`),
+    paused: spec.paused === true,
+    parallel:
+      asChoice(
+        spec.podManagementPolicy,
+        ['OrderedReady', 'Parallel'],
+        'OrderedReady',
+        `${at}.podManagementPolicy`,
+      ) === 'Parallel',
+    partition: asCount(rolling.partition, 0, `${at}.partition`),
+  };
+}
+
+function optional<T>(value: Json | undefined, parse: (value: Json) => T): T | null {
+  return value === undefined || value === null ? null : parse(value);
+}
+
+function rejectDuplicates(manifests: Manifests): void {
+  const seen = new Map<string, string>();
+  const named = [
+    ...manifests.workloads,
+    ...manifests.services.map((service) => ({ ...service, kind: 'Service' })),
+    ...manifests.budgets.map((budget) => ({ ...budget, kind: 'PodDisruptionBudget' })),
+    ...manifests.autoscalers.map((autoscaler) => ({ ...autoscaler, kind: 'HorizontalPodAutoscaler' })),
+  ];
+  for (const { kind, namespace, name, source, line } of named) {
+    const key = `${kind} ${namespace}/${name}`;
+    const place = `${source}:${line}`;
+    if (seen.has(key)) throw new InputError(`${key} exists two times: ${seen.get(key)} and ${place}`);
+    seen.set(key, place);
+  }
+}

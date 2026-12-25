@@ -1,0 +1,150 @@
+import type { IntOrPercent } from './quantity.ts';
+import type { Labels, Requirement, Selector } from './selector.ts';
+
+export type Resources = Readonly<Record<string, number>>;
+
+export interface Toleration {
+  key: string;
+  operator: string;
+  value: string;
+  effect: string;
+  seconds: number | null;
+}
+
+export interface Taint {
+  key: string;
+  value: string;
+  effect: string;
+}
+
+export interface PodAffinityTerm {
+  selector: Selector;
+  topologyKey: string;
+  /** `null`: the pod's own namespace. */
+  namespaces: string[] | null;
+  namespaceSelector: Selector;
+  matchLabelKeys: string[];
+  mismatchLabelKeys: string[];
+  weight: number;
+}
+
+export interface SpreadConstraint {
+  maxSkew: number;
+  topologyKey: string;
+  hard: boolean;
+  selector: Selector;
+  minDomains: number;
+  honorAffinity: boolean;
+  honorTaints: boolean;
+  matchLabelKeys: string[];
+}
+
+export interface PodTemplate {
+  labels: Labels;
+  requests: Resources;
+  /** What the scoring plugins assume for a pod without requests. */
+  scoringRequests: Resources;
+  nodeName: string | null;
+  nodeSelector: Labels;
+  /** `null` when there is no required node affinity; one of the terms must match. */
+  nodeAffinity: Requirement[][] | null;
+  preferredNodes: { weight: number; requirements: Requirement[] }[];
+  tolerations: Toleration[];
+  affinity: PodAffinityTerm[];
+  antiAffinity: PodAffinityTerm[];
+  preferredAffinity: PodAffinityTerm[];
+  preferredAntiAffinity: PodAffinityTerm[];
+  spread: SpreadConstraint[];
+  priorityClassName: string | null;
+  priority: number | null;
+  preemptionPolicy: 'PreemptLowerPriority' | 'Never' | null;
+}
+
+export type WorkloadKind = 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'ReplicaSet' | 'Pod';
+
+export interface Workload {
+  kind: WorkloadKind;
+  namespace: string;
+  name: string;
+  source: string;
+  line: number;
+  replicas: number;
+  /** False when the manifest leaves `spec.replicas` out, so that `kubectl apply` does not touch it. */
+  replicasInManifest: boolean;
+  template: PodTemplate;
+  minReadySeconds: number;
+  strategy: 'RollingUpdate' | 'Recreate' | 'OnDelete' | 'None';
+  maxSurge: IntOrPercent;
+  maxUnavailable: IntOrPercent;
+  paused: boolean;
+  parallel: boolean;
+  partition: number;
+}
+
+interface Named {
+  namespace: string;
+  name: string;
+  source: string;
+  line: number;
+}
+
+export interface Service extends Named {
+  selector: Labels;
+}
+
+export interface DisruptionBudget extends Named {
+  selector: Selector;
+  minAvailable: IntOrPercent | null;
+  maxUnavailable: IntOrPercent | null;
+  alwaysAllowUnhealthy: boolean;
+}
+
+export interface Autoscaler extends Named {
+  targetKind: string;
+  targetName: string;
+  minReplicas: number;
+  maxReplicas: number;
+}
+
+export interface Quota extends Named {
+  /** Limits on `pods` and on requests, keyed like {@link Resources}. */
+  hard: Resources;
+}
+
+export interface PriorityClass {
+  name: string;
+  value: number;
+  globalDefault: boolean;
+  preemptionPolicy: 'PreemptLowerPriority' | 'Never';
+}
+
+export interface NodeSpec {
+  name: string;
+  labels: Labels;
+  taints: Taint[];
+  /** `null`: enough room for everything. */
+  allocatable: Resources | null;
+  unschedulable: boolean;
+}
+
+export interface FieldNote {
+  object: string;
+  path: string;
+  reason: string;
+  source: string;
+}
+
+export interface Manifests {
+  workloads: Workload[];
+  services: Service[];
+  budgets: DisruptionBudget[];
+  autoscalers: Autoscaler[];
+  quotas: Quota[];
+  priorityClasses: PriorityClass[];
+  namespaces: Map<string, Labels>;
+  nodes: NodeSpec[];
+  /** Fields that the model does not know, so that a verdict never hides them. */
+  notes: FieldNote[];
+  /** Kinds without a part in the model, with the number of objects. */
+  skippedKinds: Map<string, number>;
+}
