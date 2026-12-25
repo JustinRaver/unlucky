@@ -1,5 +1,6 @@
 import type { Way } from '../check/ways.ts';
 import type { SourceFile } from '../manifest/parse.ts';
+import { readyEndpoints } from '../model/goals.ts';
 import { NodeFlag, Phase, type State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
@@ -8,8 +9,8 @@ import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
-import { Driver, observe } from './driver.ts';
-import { clusterNode, clusterObjects, relaxPod, versionMarks } from './objects.ts';
+import { Driver, endpointsOf, observe } from './driver.ts';
+import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
 import {
   isPodReady,
   lineOfClusterPod,
@@ -66,7 +67,7 @@ export class Replay {
     };
 
     await this.#start(trace.start);
-    difference = await this.#compare(trace.start);
+    difference = (await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start));
     report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
     let before = trace.start;
     for (let index = 0; index < trace.steps.length && !difference; index++) {
@@ -136,6 +137,12 @@ export class Replay {
       await this.#place(waiting, codec.node(pod));
       await this.#markPod(codec.pack(codec.kind(pod), codec.node(pod), Phase.Bound), MARK.start);
     }
+    await this.#driver.untilQuiet();
+    await this.#driver.pause(
+      pausedDeployments(this.#files).filter(({ metadata: { namespace = 'default' } }) =>
+        this.#namespaces.has(namespace),
+      ),
+    );
   }
 
   async #untilServiceAccounts(): Promise<void> {
@@ -341,21 +348,15 @@ export class Replay {
   /** For a trap: everything that waited for the replay may go on now, and the cluster must still be stuck. */
   async #ending(): Promise<{ ending: string; reproduced: boolean }> {
     const { property, trace } = this.#way;
-    const { world, codec } = this.#stepper;
+    const { world } = this.#stepper;
     const last = trace.steps.at(-1)?.after ?? trace.start;
-    const isDown = (node: number) => (last.head[codec.layout.node + node]! & NodeFlag.Down) !== 0;
     if (property.kind === 'outage') {
       const service = world.services[property.service]!;
-      if (service.spec.standsFor) return this.#endingWithoutService(service, isDown);
-      const slices = await this.#cluster.api.list('EndpointSlice', service.spec.namespace);
-      const dead = new Set(world.nodes.filter((_, node) => isDown(node)).map(({ name }) => name));
-      const ready = slices
-        .filter(({ metadata }) => metadata.labels?.['kubernetes.io/service-name'] === service.spec.name)
-        .flatMap((slice) => (slice as unknown as { endpoints: Endpoint[] | null }).endpoints ?? [])
-        .filter(({ conditions, nodeName }) => conditions.ready && !dead.has(nodeName)).length;
+      const ready = await this.#countReady(service, last);
+      const what = service.spec.standsFor ? 'ready pod' : 'ready endpoint';
       return {
-        ending: `Service/${service.spec.name} has ${ready} ready endpoints on machines that run`,
-        reproduced: ready < service.minReady,
+        ending: `${service.spec.standsFor ?? 'Service'}/${service.spec.name} has ${count(ready, what)} on machines that run`,
+        reproduced: ready < service.minReady && ready === readyEndpoints(this.#stepper, last, service),
       };
     }
     await this.#release();
@@ -379,22 +380,40 @@ export class Replay {
     };
   }
 
-  /** Without a Service there are no endpoints, so the ready pods of the workload count. */
-  async #endingWithoutService({ spec, minReady }: ModelService, isDown: (node: number) => boolean) {
-    const { world } = this.#stepper;
-    const workload = world.workloads.find(
-      ({ spec: own }) =>
-        own.kind === spec.standsFor && own.name === spec.name && own.namespace === spec.namespace,
-    )!;
-    const nodes = new Set(world.nodes.filter((_, node) => !isDown(node)).map(({ name }) => name));
-    const observed = observe(await this.#driver.untilQuiet(), this.#namespaces);
-    const ready = this.#podsOf(workload, observed).filter(
-      (pod) => isPodReady(pod) && !pod.metadata.deletionTimestamp && nodes.has(String(pod.spec?.nodeName)),
+  /** An outage at the end proves something only when the same count was right at the start. */
+  async #compareReady(state: State): Promise<ReplayResult['difference']> {
+    const { property } = this.#way;
+    if (property.kind !== 'outage') return null;
+    const service = this.#stepper.world.services[property.service]!;
+    const real = await this.#countReady(service, state);
+    const model = readyEndpoints(this.#stepper, state, service);
+    if (real === model) return null;
+    const line = (ready: number) => `${service.spec.name}: ${count(ready, 'ready endpoint')}`;
+    return { onlyInCluster: [line(real)], onlyInModel: [line(model)] };
+  }
+
+  /** Endpoints on machines that run; without a Service there are none, so the ready pods count instead. */
+  async #countReady({ spec }: ModelService, state: State): Promise<number> {
+    const { world, codec } = this.#stepper;
+    const running = new Set(
+      world.nodes
+        .filter((_, node) => !(state.head[codec.layout.node + node]! & NodeFlag.Down))
+        .map(({ name }) => name),
+    );
+    const everything = await this.#driver.untilQuiet();
+    if (spec.standsFor) {
+      const workload = world.workloads.find(
+        ({ spec: { kind, name, namespace } }) =>
+          kind === spec.standsFor && name === spec.name && namespace === spec.namespace,
+      )!;
+      return this.#podsOf(workload, observe(everything, this.#namespaces)).filter(
+        (pod) =>
+          isPodReady(pod) && !pod.metadata.deletionTimestamp && running.has(String(pod.spec?.nodeName)),
+      ).length;
+    }
+    return endpointsOf(everything.endpointSlices, spec).filter(
+      ({ conditions, nodeName }) => conditions.ready && running.has(nodeName),
     ).length;
-    return {
-      ending: `${spec.standsFor}/${spec.name} has ${count(ready, 'ready pod')} on machines that run`,
-      reproduced: ready < minReady,
-    };
   }
 
   #podsOf({ spec }: ModelWorkload, observed: Observed): KubeObject[] {
@@ -453,11 +472,6 @@ export class Replay {
     const old = own.filter(({ metadata }) => metadata.annotations?.[MARK.revision] !== newest).length;
     return template && old > 0 ? `${old} of ${own.length} pods still run an old version` : null;
   }
-}
-
-interface Endpoint {
-  nodeName: string;
-  conditions: { ready?: boolean };
 }
 
 function without(lines: string[], others: string[]): string[] {

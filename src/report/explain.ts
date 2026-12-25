@@ -1,6 +1,8 @@
+import { unmetNodeRule } from '../manifest/invented.ts';
 import { budgetStatus, Eviction, judgeEviction } from '../model/disruption.ts';
 import { hasBrokenTarget, hasWantedState } from '../model/goals.ts';
 import { Refusal } from '../model/scheduler.ts';
+import { tolerates } from '../model/scheduling.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isExternal } from '../model/steps.ts';
@@ -113,6 +115,9 @@ export class Explainer {
     } else if (existing < wanted) {
       reasons.push(...this.#whyFewer(state, workload, wanted - existing));
     } else if (spec.kind === 'Deployment' && this.#hasOldPods(state, workload, target)) {
+      if (this.#isQuotaUsedUp(state, workload)) {
+        reasons.push(`${this.#quotaNames(workload)} is used up, so no new pod can be created.`);
+      }
       reasons.push(
         `Deployment/${spec.name} may not delete an old pod before a new one is ready (${this.#narrator.limits(state, workload)}).`,
       );
@@ -140,16 +145,19 @@ export class Explainer {
       const kind = codec.kind(pod);
       if (codec.phase(pod) !== Phase.Unscheduled || !isMeant(kind)) return;
       scheduler.prepare(state, kind);
-      const answers = new Map<Refusal, string[]>();
+      const answers = new Map<string, string[]>();
+      let isPlaceable = false;
       const pinned = this.#stepper.pinnedNode(pod);
       for (let node = 0; node < world.nodes.length; node++) {
         if (pinned >= 0 && node !== pinned) continue;
         const answer = scheduler.refusal(state, node);
-        answers.set(answer, [...(answers.get(answer) ?? []), world.nodes[node]!.name]);
+        isPlaceable ||= answer === Refusal.None;
+        const text = this.#refusalOf(pod, node, answer);
+        answers.set(text, [...(answers.get(text) ?? []), world.nodes[node]!.name]);
       }
-      if (answers.has(Refusal.None)) return;
-      const parts = [...answers].map(([answer, nodes]) => {
-        const text = REFUSALS[answer];
+      if (isPlaceable) return;
+      const parts = [...answers].map(([text, nodes]) => {
+        if (nodes.length === world.nodes.length && nodes.length > 1) return `every node ${text}`;
         return `${shortList(nodes)} ${nodes.length === 1 ? text : plural(text)}`;
       });
       const who =
@@ -159,6 +167,38 @@ export class Explainer {
       reasons.push(`${capitalize(who)} cannot be placed: ${parts.join('; ')}.`);
     });
     return reasons;
+  }
+
+  /** Names what is missing on the node, where a label or a taint decides. */
+  #refusalOf(pod: number, node: number, answer: Refusal): string {
+    const { world, codec } = this.#stepper;
+    const { template } = this.#stepper.workloadOf(pod).spec;
+    const { labels, taints, name } = world.nodes[node]!;
+    if (answer === Refusal.NodeRule) {
+      if (template.nodeName !== null && template.nodeName !== name) {
+        return `is not ${template.nodeName}, which its nodeName asks for`;
+      }
+      const unmet = unmetNodeRule(template, world.nodes[node]!);
+      if (unmet) return `does not have ${unmet}, which its node selector or node affinity asks for`;
+      const taint = taints.find(
+        (own) => own.effect !== 'PreferNoSchedule' && !tolerates(template.tolerations, own),
+      );
+      if (taint) {
+        const value = taint.value && `=${taint.value}`;
+        return `has the taint ${taint.key}${value}:${taint.effect}, which it does not tolerate`;
+      }
+    }
+    const rules = world.rules[codec.kind(pod)]!;
+    const keys =
+      answer === Refusal.Spread
+        ? rules.hardSpread.map(({ constraint }) => constraint.topologyKey)
+        : answer === Refusal.Affinity
+          ? rules.attractedTo.map(({ topologyKey }) => topologyKey)
+          : [];
+    const missing = keys.find((key) => !(key in labels));
+    if (!missing) return REFUSALS[answer];
+    const rule = answer === Refusal.Spread ? 'topology spread constraint' : 'pod affinity';
+    return `has no label ${missing}, which its ${rule} needs`;
   }
 
   #judge(state: State, phase: number, budgets: ModelBudget[]): Eviction {
@@ -186,15 +226,23 @@ export class Explainer {
     const { currentHealthy, desiredHealthy } = budgetStatus(world, codec, state, budget);
     if (currentHealthy > desiredHealthy) return [];
     const reasons = this.whyPodsWait(state, (kind) => budget.kinds[kind] === 1);
+    const broken = new Map<string, Set<string>>();
     this.#eachGroup(state, (pod) => {
       if (budget.kinds[codec.kind(pod)] === 0 || !this.#stepper.isBroken(state, pod)) return;
       if (codec.phase(pod) !== Phase.Unready) return;
-      reasons.push(
-        `${capitalize(this.#narrator.podName(state, pod))} on ${world.nodes[codec.node(pod)]!.name} never becomes ready, and with ` +
-          `unhealthyPodEvictionPolicy ${budget.spec.alwaysAllowUnhealthy ? 'AlwaysAllow' : 'IfHealthyBudget'} ` +
-          `it ${budget.spec.alwaysAllowUnhealthy ? 'may be evicted' : 'may be evicted only while enough other pods are healthy'}.`,
-      );
+      const name = this.#narrator.podName(state, pod);
+      const { name: node } = world.nodes[codec.node(pod)]!;
+      broken.set(name, (broken.get(name) ?? new Set()).add(node));
     });
+    const { alwaysAllowUnhealthy } = budget.spec;
+    for (const [name, nodes] of broken) {
+      const who = nodes.size > 1 ? name.replace(/^a pod/, 'the pods') : name;
+      reasons.push(
+        `${capitalize(who)} on ${listOf([...nodes])} never ${nodes.size > 1 ? 'become' : 'becomes'} ready, and with ` +
+          `unhealthyPodEvictionPolicy ${alwaysAllowUnhealthy ? 'AlwaysAllow' : 'IfHealthyBudget'} ` +
+          `${nodes.size > 1 ? 'they' : 'it'} may be evicted${alwaysAllowUnhealthy ? '' : ' only while enough other pods are healthy'}.`,
+      );
+    }
     return reasons;
   }
 
@@ -202,11 +250,20 @@ export class Explainer {
     const { spec, rejection } = workload;
     const name = `${spec.kind}/${spec.name}`;
     if (rejection) return [`The API server rejects the pods of ${name}: ${rejection}.`];
-    if (workload.quotas.length > 0 && this.#stepper.quotaRoom(state, workload) === 0) {
-      const names = workload.quotas.map((quota) => `ResourceQuota/${quota.spec.name}`);
-      return [`${listOf(names)} is used up, so ${count(missing, 'pod')} of ${name} cannot be created.`];
+    if (this.#isQuotaUsedUp(state, workload)) {
+      return [
+        `${this.#quotaNames(workload)} is used up, so ${count(missing, 'pod')} of ${name} cannot be created.`,
+      ];
     }
     return [];
+  }
+
+  #isQuotaUsedUp(state: State, workload: ModelWorkload): boolean {
+    return workload.quotas.length > 0 && this.#stepper.quotaRoom(state, workload) === 0;
+  }
+
+  #quotaNames({ quotas }: ModelWorkload): string {
+    return listOf(quotas.map(({ spec }) => `ResourceQuota/${spec.name}`));
   }
 
   #hasOldPods(state: State, workload: ModelWorkload, target: number): boolean {
@@ -232,7 +289,7 @@ export class Explainer {
 
 /** Names such as `db-2` stay as they are. */
 function capitalize(text: string): string {
-  return text.replace(/^a /, 'A ');
+  return text.replace(/^a /, 'A ').replace(/^the /, 'The ');
 }
 
 function shortList(names: string[]): string {

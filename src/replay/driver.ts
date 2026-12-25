@@ -35,19 +35,31 @@ export class Driver {
 
   async read(): Promise<Everything> {
     const { api } = this.#cluster;
-    const [pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas, autoscalers] =
-      await Promise.all([
-        api.list('Pod'),
-        api.list('Node'),
-        api.list('Deployment'),
-        api.list('StatefulSet'),
-        api.list('DaemonSet'),
-        api.list('ReplicaSet'),
-        api.list('PodDisruptionBudget'),
-        api.list('ResourceQuota'),
-        api.list('HorizontalPodAutoscaler'),
-      ]);
-    return { pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas, autoscalers };
+    const [
+      pods,
+      nodes,
+      deployments,
+      statefulSets,
+      daemonSets,
+      replicaSets,
+      budgets,
+      quotas,
+      autoscalers,
+      endpointSlices,
+    ] = await Promise.all([
+      api.list('Pod'),
+      api.list('Node'),
+      api.list('Deployment'),
+      api.list('StatefulSet'),
+      api.list('DaemonSet'),
+      api.list('ReplicaSet'),
+      api.list('PodDisruptionBudget'),
+      api.list('ResourceQuota'),
+      api.list('HorizontalPodAutoscaler'),
+      api.list('EndpointSlice'),
+    ]);
+    const workloads = { deployments, statefulSets, daemonSets, replicaSets };
+    return { pods, nodes, ...workloads, budgets, quotas, autoscalers, endpointSlices };
   }
 
   /**
@@ -190,6 +202,13 @@ export class Driver {
     }
   }
 
+  async pause(deployments: KubeObject[]): Promise<void> {
+    for (const { metadata } of deployments) {
+      const { name, namespace = 'default' } = metadata;
+      await this.#cluster.api.patch('Deployment', namespace, name, { spec: { paused: true } });
+    }
+  }
+
   async uncordon(node: string): Promise<void> {
     this.drains.delete(node);
     await this.cordon(node, false);
@@ -280,6 +299,21 @@ function podsToDrain({ pods }: Everything, node: string): KubeObject[] {
     ({ metadata }) =>
       metadata.ownerReferences?.find((reference) => reference.controller)?.kind !== 'DaemonSet',
   );
+}
+
+interface Endpoint {
+  nodeName: string;
+  conditions: { ready?: boolean };
+}
+
+export function endpointsOf(slices: KubeObject[], service: { namespace: string; name: string }): Endpoint[] {
+  return slices
+    .filter(
+      ({ metadata }) =>
+        metadata.namespace === service.namespace &&
+        metadata.labels?.['kubernetes.io/service-name'] === service.name,
+    )
+    .flatMap((slice) => (slice as unknown as { endpoints: Endpoint[] | null }).endpoints ?? []);
 }
 
 /** The part of the cluster that belongs to some namespaces, in the form that a snapshot needs. */

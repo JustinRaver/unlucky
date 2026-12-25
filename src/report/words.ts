@@ -6,9 +6,10 @@ import { preferredNodes } from '../model/scoring.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isEvent, Step, STEP_NAMES } from '../model/steps.ts';
-import type { ModelService, ModelWorkload } from '../model/world.ts';
+import type { ModelBudget, ModelService, ModelWorkload } from '../model/world.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { StoryStep } from './types.ts';
+import { durationOf, openWindow } from './windows.ts';
 
 export function count(amount: number, noun: string): string {
   return `${amount.toLocaleString('en-US')} ${noun}${amount === 1 ? '' : 's'}`;
@@ -37,9 +38,14 @@ export class Narrator {
     return {
       step: STEP_NAMES[step.step],
       event: isEvent(step.step),
-      text: this.#sentence(before, step),
+      text: `${this.#sentence(before, step)}${isEvent(step.step) ? this.#window(before) : ''}`,
       effects: this.#effects(before, step.after),
     };
+  }
+
+  #window(before: State): string {
+    const window = openWindow(this.#stepper, before);
+    return window && `, ${window}`;
   }
 
   nodeName(node: number): string {
@@ -151,7 +157,7 @@ export class Narrator {
       case Step.NodeDetected:
         return `after about 50 seconds Kubernetes marks ${listOf(this.#changedNodes(before, after, NodeFlag.Detected))} as NotReady`;
       case Step.TaintEviction:
-        return `${detail} seconds later Kubernetes deletes ${this.#groupPods(before, victims)}; a budget does not stop this`;
+        return `${durationOf(detail)} later Kubernetes deletes ${this.#groupPods(before, victims)}; a budget does not stop this`;
       case Step.NodeBack:
         return `${listOf(this.#changedNodes(before, after, NodeFlag.Down))} comes back`;
     }
@@ -259,6 +265,23 @@ export class Narrator {
       : `, although ${listOf(names)} does not allow it: preemption only tries to respect budgets`;
   }
 
+  /** The budget believes the status of a pod, which nobody updates while its machine is dead. */
+  #deadPods(state: State, budget: ModelBudget): string {
+    const { codec } = this.#stepper;
+    const nodes = new Set<string>();
+    for (let i = 0; i < state.count; i++) {
+      const pod = state.pods[i]!;
+      const phase = codec.phase(pod);
+      if (budget.kinds[codec.kind(pod)] === 0 || (phase !== Phase.Ready && phase !== Phase.Available))
+        continue;
+      if (state.head[codec.layout.node + codec.node(pod)]! & NodeFlag.Down)
+        nodes.add(this.nodeName(codec.node(pod)));
+    }
+    return nodes.size === 0
+      ? ''
+      : `, because Kubernetes has not noticed yet that ${listOf([...nodes])} ${nodes.size === 1 ? 'is' : 'are'} dead`;
+  }
+
   #evictionReason(state: State, pod: number): string {
     const { world, codec } = this.#stepper;
     const budgets = world.budgetsOfKind[codec.kind(pod)]!.map((index) => world.budgets[index]!);
@@ -277,7 +300,7 @@ export class Narrator {
         const stale = seen(0).disruptionsAllowed === 0;
         return stale
           ? `the status of PodDisruptionBudget/${budgets[0]!.spec.name} is some milliseconds old and still allows it`
-          : `PodDisruptionBudget/${budgets[0]!.spec.name} asks for ${desiredHealthy} healthy pods and there are ${currentHealthy}`;
+          : `PodDisruptionBudget/${budgets[0]!.spec.name} asks for ${count(desiredHealthy, 'healthy pod')} and counts ${currentHealthy}${this.#deadPods(state, budgets[0]!)}`;
       }
     }
   }

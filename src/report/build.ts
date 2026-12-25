@@ -6,7 +6,7 @@ import type { Way } from '../check/ways.ts';
 import { defaultNodes } from '../manifest/cluster.ts';
 import type { Manifests, NodeSpec } from '../manifest/types.ts';
 import { minimumOf } from '../model/world.ts';
-import { boundsOf } from './bounds.ts';
+import { boundsOf, describeBounds } from './bounds.ts';
 import { cannotStart, FindingBuilder, refToService } from './findings.ts';
 import type { Finding, Report } from './types.ts';
 
@@ -73,8 +73,9 @@ export function check(
     notes: scope.notes,
     skippedKinds: [...manifests.skippedKinds].map(([kind, count]) => ({ kind, count })),
     skippedFiles: manifests.skippedFiles,
+    covered: '',
   };
-  return { ...report, verdict: verdictOf(report) };
+  return { ...report, covered: describeBounds(report), verdict: verdictOf(report) };
 }
 
 /** What a reader learns most from comes first. */

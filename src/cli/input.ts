@@ -71,7 +71,7 @@ function readPath(path: string): SourceFile[] {
     });
 }
 
-function readText(path: string): string {
+export function readText(path: string): string {
   try {
     return readFileSync(path, 'utf8');
   } catch (error) {

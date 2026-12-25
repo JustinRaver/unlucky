@@ -43,6 +43,17 @@ export function clusterObjects(files: SourceFile[], { gated } = { gated: false }
   return [...prepared.flatMap(runtimeClass), ...prepared];
 }
 
+/**
+ * A Deployment that is paused from its birth on never gets a pod. The model means one that ran before somebody
+ * paused it, so `clusterObjects` leaves the pause out and these get it when their pods exist.
+ */
+export function pausedDeployments(files: SourceFile[]): KubeObject[] {
+  return files
+    .flatMap(readObjects)
+    .map(({ json }) => json as unknown as KubeObject)
+    .filter(({ kind, spec }) => kind === 'Deployment' && spec?.paused === true);
+}
+
 /** The API server takes an overhead only together with a RuntimeClass that has the same one. */
 function runtimeClass({ kind, metadata, spec }: KubeObject): KubeObject[] {
   const template =
@@ -155,7 +166,7 @@ function prepare(object: JsonRecord, gated: boolean): KubeObject {
   };
   const { status: _, ...rest } = object;
   if (WITH_TEMPLATE.has(kind)) {
-    const spec = asRecord(object.spec, 'spec');
+    const { paused: _, ...spec } = asRecord(object.spec, 'spec');
     return {
       ...rest,
       metadata,

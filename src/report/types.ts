@@ -16,6 +16,8 @@ export interface Report {
   /** Only for the command `fix`: one entry per group of workloads that can break. */
   fixes?: Fix[];
   bounds: Bounds;
+  /** The bounds in one sentence: every option that has an influence is in it. */
+  covered: string;
   /** What the search left open at its limits; empty when `bounds.complete` is true. */
   unfinished: Unfinished[];
   notes: FieldNote[];

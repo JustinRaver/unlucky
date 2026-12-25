@@ -7,6 +7,7 @@ import { Worker } from 'node:worker_threads';
 import { KUBERNETES_VERSION } from '../src/replay/cluster.ts';
 import type { BatchInput, CaseResult, Outcome } from './batch.ts';
 import { generateCase } from './generate.ts';
+import type { Known } from './known.ts';
 
 const { values } = parseArgs({
   options: {
@@ -57,8 +58,7 @@ async function main(): Promise<number> {
   await Promise.all(workers);
   results.sort((a, b) => a.seed - b.seed);
   const amount = (outcome: Outcome) => results.filter((running) => running.outcome === outcome).length;
-  const known = (reason: 'hasOldBudget' | 'exceedsQuota' | 'replacesTwice') =>
-    results.filter((running) => running.outcome === 'known' && running[reason]).length;
+  const known = (reason: Known) => results.filter((running) => running.known === reason).length;
   for (const { report, outcome } of results) if (outcome === 'different') console.log(`${report}\n`);
   for (const error of errors) console.log(`error in ${error}\n`);
   const compared = results.reduce((sum, running) => sum + running.compared, 0);
@@ -68,8 +68,8 @@ async function main(): Promise<number> {
   console.log(
     `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
-      `${amount('known')} show a known difference (${known('hasOldBudget')} an old budget status, ` +
-      `${known('exceedsQuota')} a quota that let in too many pods, ${known('replacesTwice')} a pod replaced twice), ` +
+      `${amount('known')} show a known difference (${known('old-budget')} an old budget status, ` +
+      `${known('exceeded-quota')} a quota that let in too many pods, ${known('replaced-twice')} a pod replaced twice), ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
   );

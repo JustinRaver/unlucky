@@ -20,6 +20,9 @@ export interface Arguments {
   search: SearchOptions;
   format: 'text' | 'json' | 'github';
   verbose: boolean;
+  all: boolean;
+  /** File with an earlier report in JSON. */
+  baseline: string | null;
   help: boolean;
   version: boolean;
 }
@@ -58,7 +61,10 @@ What may happen
   --max-states <n>          limit for all searches together (default ${DEFAULT_SEARCH.maxStates.toLocaleString('en-US')})
 
 Output
-  --json   --format <text|json|github>   --verbose   --help   --version
+  --json   --format <text|json|github>   --help   --version
+  --all                     the story of every finding, also of the plain and the unlikely ones
+  --verbose                 every step of the controllers
+  --baseline <file>         the output of an earlier --json: only findings that are not in it count
 
 Exit code: 0 nothing found, 1 found something, 2 wrong input, 3 stopped at the limit without an answer,
 4 the replay on a real control plane went another way than the model.
@@ -125,6 +131,8 @@ export function readArguments(argv: string[]): Arguments {
     },
     format,
     verbose: values.verbose ?? false,
+    all: values.all ?? false,
+    baseline: values.baseline ?? null,
     help: values.help ?? false,
     version: values.version ?? false,
   };
@@ -161,6 +169,8 @@ function parse(args: string[]) {
         json: flag,
         format: text,
         verbose: { ...flag, short: 'v' },
+        all: flag,
+        baseline: text,
         help: { ...flag, short: 'h' },
         version: flag,
       },

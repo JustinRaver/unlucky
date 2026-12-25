@@ -7,18 +7,15 @@ import { parseManifests } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
 import { compileWorld, type World } from '../src/model/world.ts';
+import { ApiError } from '../src/replay/api.ts';
 import { KwokCluster } from '../src/replay/cluster.ts';
-import { Driver, observe } from '../src/replay/driver.ts';
+import { Driver, endpointsOf, observe } from '../src/replay/driver.ts';
 import type { Everything } from '../src/replay/unfinished.ts';
-import { clusterNode, clusterObjects, versionMarks } from '../src/replay/objects.ts';
-import {
-  comparableBudgets,
-  snapshotOfCluster,
-  snapshotOfModel,
-  type Snapshot,
-} from '../src/replay/snapshot.ts';
+import { clusterNode, clusterObjects, versionMarks, pausedDeployments } from '../src/replay/objects.ts';
+import { comparableBudgets, snapshotOfCluster, type Snapshot } from '../src/replay/snapshot.ts';
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
-import { Reference } from './reference.ts';
+import { explainDifference, type Known } from './known.ts';
+import { endpointLine, Reference } from './reference.ts';
 
 const MAX_MODEL_STATES = 300_000;
 
@@ -36,9 +33,7 @@ export interface CaseResult {
   late: number;
   /** Agrees also without races. */
   strict: boolean;
-  hasOldBudget: boolean;
-  exceedsQuota: boolean;
-  replacesTwice: boolean;
+  known: Known | null;
   report: string;
 }
 
@@ -55,32 +50,15 @@ class Running {
   /** Settled states that needed a second look; see `compareAll`. */
   late = 0;
   report = '';
-  /**
-   * Known difference: the controller of budgets does not watch the size of a workload, only its pods. A new size
-   * that changes no pod at once leaves the status as it was, computed for the old size.
-   */
-  hasOldBudget = false;
-
-  /**
-   * Known difference: the quota controller adds up the pods of its cache. When it misses a pod that has just been
-   * created, it writes a usage that is too low, and the API server lets in more pods than the quota allows.
-   */
-  exceedsQuota = false;
-
-  /**
-   * Known difference: the StatefulSet controller deletes pods by name, without their UID. When its cache still
-   * shows the old pod, it deletes the new one that has just taken the name, and that pod starts once more.
-   * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go
-   */
-  replacesTwice = false;
+  known: Known | null = null;
   stepBegan = new Date();
-
-  get verdictOnDifference(): Outcome {
-    return this.hasOldBudget || this.exceedsQuota || this.replacesTwice ? 'known' : 'different';
-  }
+  readonly namespaces: ReadonlySet<string>;
+  /** What the last comparison that failed looked at. */
+  #failed: { seen: Snapshot; allowed: Snapshot[]; everything: Everything } | null = null;
 
   constructor(own: Case) {
     this.case = own;
+    this.namespaces = new Set(own.namespaces);
     const manifests = parseManifests([own.file]);
     const rollouts = own.events.filter(({ kind }) => kind === 'rollout' || kind === 'bad-rollout').length;
     const make = (races: boolean) => {
@@ -104,7 +82,8 @@ class Running {
 
   /** Returns false when the cluster is in a state that the model does not allow. */
   compare(everything: Everything, step: string): boolean {
-    const seen = snapshotOfCluster(this.world, observe(everything, new Set([this.case.namespace])));
+    const observed = observe(everything, this.namespaces);
+    const seen = [...snapshotOfCluster(this.world, observed), ...this.#endpointLines(everything)].sort();
     this.strictHeld = this.strictHolds;
     if (this.strictHolds) {
       const before = this.strict.possible;
@@ -121,18 +100,43 @@ class Running {
       return true;
     }
     this.reference.possible = settled;
-    const allowed = settled.map((state) => snapshotOfModel(this.reference.stepper, state));
+    const allowed = settled.map((state) => this.reference.snapshot(state));
     this.report = describe(this, step, seen, allowed);
-    this.exceedsQuota = this.world.quotas.some(({ spec }) => {
-      const pods = everything.pods.filter(({ metadata }) => metadata.namespace === this.case.namespace);
-      return pods.filter(({ metadata }) => !metadata.deletionTimestamp).length > (spec.hard.pods ?? Infinity);
-    });
-    const withoutBudgets = (snapshot: Snapshot) =>
-      snapshot.filter((line) => !line.startsWith('PodDis')).join();
-    this.hasOldBudget =
-      hasOldBudget(this.world, everything) &&
-      allowed.some((own) => withoutBudgets(own) === withoutBudgets(seen));
+    this.#failed = { seen, allowed, everything };
     return false;
+  }
+
+  explain(replacedTwice: ReadonlySet<string>): Known | null {
+    const { seen, allowed, everything } = this.#failed!;
+    const oldBudgets = oldBudgetsOf(this.world, everything);
+    return explainDifference(seen, allowed, {
+      oldBudgets,
+      exceedsQuota: this.#exceedsQuota(everything),
+      replacedTwice,
+    });
+  }
+
+  #endpointLines({ endpointSlices }: Everything): string[] {
+    return this.world.services.map(({ spec }) => {
+      const ready = endpointsOf(endpointSlices, spec).filter(({ conditions }) => conditions.ready);
+      return endpointLine(spec.name, ready.length);
+    });
+  }
+
+  #exceedsQuota({ pods }: Everything): boolean {
+    const { quotas, workloads, resourceNames } = this.world;
+    return quotas.some(({ spec: { namespace, hard } }) =>
+      resourceNames.some((name, resource) => {
+        const living = pods.filter(
+          ({ metadata }) => metadata.namespace === namespace && !metadata.deletionTimestamp,
+        );
+        const used = living.reduce((sum, { metadata }) => {
+          const owner = workloads.find(({ spec }) => spec.name === metadata.labels?.app);
+          return sum + (owner?.requests[resource] ?? 0);
+        }, 0);
+        return used > (hard[name] ?? Infinity);
+      }),
+    );
   }
 }
 
@@ -156,14 +160,22 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   await driver.untilQuiet();
   await Promise.all(
     all.map(async (running) => {
-      const { namespace, file } = running.case;
-      for (const object of clusterObjects([file])) {
+      for (const object of clusterObjects([running.case.file])) {
         if (object.kind === 'Node') continue;
-        await api.create(object, object.metadata.namespace ?? '');
-        if (object.kind === 'Namespace') await untilServiceAccount(cluster, namespace);
+        const { name, namespace = '' } = object.metadata;
+        await api.create(object, namespace).catch((error: unknown) => {
+          // A controller tries again when a quota refuses a pod; a Pod without a controller just does not exist.
+          const isRefused = object.kind === 'Pod' && error instanceof ApiError && error.status === 403;
+          if (!isRefused) throw error;
+          running.reference.refuse(name);
+          running.strict.refuse(name);
+        });
+        if (object.kind === 'Namespace') await untilServiceAccount(cluster, name);
       }
     }),
   );
+  await driver.untilQuiet();
+  await driver.pause(batch.flatMap(({ file }) => pausedDeployments([file])));
   let everything = await compareAll(driver, all, () => 'the start');
 
   const steps = Math.max(...batch.map(({ events }) => events.length));
@@ -186,13 +198,13 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   return all;
 }
 
-/** Whether the status of a budget belongs to another size than the one that its workloads have now. */
-function hasOldBudget(
+/** Budgets whose status belongs to another size than the one that their workloads have now. */
+function oldBudgetsOf(
   world: World,
   { budgets, deployments, statefulSets, replicaSets }: Everything,
-): boolean {
+): Set<string> {
   const scaled = [...deployments, ...statefulSets, ...replicaSets];
-  return comparableBudgets(world).some(({ spec, kinds }) => {
+  const old = comparableBudgets(world).filter(({ spec, kinds }) => {
     if (spec.maxUnavailable === null && !spec.minAvailable?.percent) return false;
     const own = world.workloads.filter(({ index }) =>
       world.kinds.some(({ workload }, kind) => workload === index && kinds[kind] === 1),
@@ -208,6 +220,7 @@ function hasOldBudget(
     );
     return Number(budget?.status?.expectedPods ?? 0) !== size;
   });
+  return new Set(old.map(({ spec }) => spec.name));
 }
 
 /**
@@ -223,9 +236,7 @@ async function compareAll(
   const differing = running.filter((one) => !one.compare(everything, nameOf(one)));
   if (differing.length === 0) return everything;
   const isWaiting = (one: Running) =>
-    everything.pods.some(
-      ({ metadata, spec }) => metadata.namespace === one.case.namespace && !spec?.nodeName,
-    );
+    everything.pods.some(({ metadata, spec }) => one.namespaces.has(metadata.namespace!) && !spec?.nodeName);
   const mayBeLate = differing.filter(isWaiting);
   for (const one of differing) if (!mayBeLate.includes(one)) await conclude(driver, one);
   if (mayBeLate.length === 0) return everything;
@@ -245,11 +256,14 @@ async function compareAll(
 
 async function conclude(driver: Driver, one: Running): Promise<void> {
   // Pods of other controllers never use a name again, so this can only be a pod of a StatefulSet.
-  one.replacesTwice = (await driver.replacedTwice(one.case.namespace, one.stepBegan)).length > 0;
-  one.outcome = one.verdictOnDifference;
-  if (one.outcome !== 'different') return;
-  const history = await driver.history(one.case.namespace);
-  one.report += ['', '    what the controllers did:', ...history].join('\n      ');
+  const twice = await Promise.all(
+    [...one.namespaces].map((namespace) => driver.replacedTwice(namespace, one.stepBegan)),
+  );
+  one.known = one.explain(new Set(twice.flat()));
+  one.outcome = one.known ? 'known' : 'different';
+  if (one.known) return;
+  const history = await Promise.all([...one.namespaces].map((namespace) => driver.history(namespace)));
+  one.report += ['', '    what the controllers did:', ...history.flat().sort()].join('\n      ');
 }
 
 async function untilServiceAccount(cluster: KwokCluster, namespace: string): Promise<void> {
@@ -277,14 +291,14 @@ async function applyEvent(
       await driver.uncordon(nodeOf(event.node));
       break;
     case 'node-failure':
-      await driver.freeze(nodeOf(event.node), last.pods);
-      await driver.silence(nodeOf(event.node));
+      for (const node of event.nodes) await driver.freeze(nodeOf(node), last.pods);
+      await Promise.all(event.nodes.map((node) => driver.silence(nodeOf(node))));
       break;
     case 'node-back':
-      await driver.bringBack(nodeOf(event.node), last.pods);
+      await Promise.all(event.nodes.map((node) => driver.bringBack(nodeOf(node), last.pods)));
       break;
     case 'crash': {
-      const pods = observe(last, new Set([running.case.namespace])).pods.filter(
+      const pods = observe(last, running.namespaces).pods.filter(
         ({ metadata, status }) =>
           metadata.labels?.app === `w${event.workload}` &&
           status?.phase === 'Running' &&
@@ -313,7 +327,7 @@ async function applyEvent(
 }
 
 function resultOf(running: Running): CaseResult {
-  const { outcome, compared, late, strictHolds, hasOldBudget, exceedsQuota, replacesTwice, report } = running;
+  const { outcome, compared, late, strictHolds, known, report } = running;
   const { seed } = running.case;
   return {
     seed,
@@ -321,9 +335,7 @@ function resultOf(running: Running): CaseResult {
     compared,
     late,
     strict: strictHolds,
-    hasOldBudget,
-    exceedsQuota,
-    replacesTwice,
+    known,
     report,
   };
 }

@@ -35,6 +35,8 @@ function podStatus(ready: 'True' | 'False'): string {
     '{{ range .spec.containers }}',
     `- {name: {{ .name | Quote }}, image: {{ .image | Quote }}, ready: ${ready === 'True'}, restartCount: 0, state: {running: {startedAt: {{ Now | Quote }}}}}`,
     '{{ end }}',
+    // A pod without an address never becomes an endpoint of a Service.
+    `podIP: {{ PodIPWith .spec.nodeName false ( or .metadata.uid "" ) ( or .metadata.name "" ) ( or .metadata.namespace "" ) | Quote }}`,
     'phase: Running',
     'startTime: {{ Now | Quote }}',
   ].join('\n');

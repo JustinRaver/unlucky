@@ -1,8 +1,13 @@
 import { NodeFlag, Phase, type State, Word } from '../src/model/state.ts';
 import type { Stepper } from '../src/model/stepper.ts';
 import { isExternal, Step } from '../src/model/steps.ts';
+import { readyEndpoints } from '../src/model/goals.ts';
 import { type Snapshot, snapshotOfModel } from '../src/replay/snapshot.ts';
 import type { ClusterEvent } from './generate.ts';
+
+export function endpointLine(service: string, ready: number): string {
+  return `Service/${service} has ${ready} ready endpoints`;
+}
 
 /** Follows all the states that the model allows for a cluster of which only the settled states are seen. */
 export class Reference {
@@ -51,8 +56,27 @@ export class Reference {
   /** Keeps the states that look like the cluster. */
   keep(seen: Snapshot): number {
     const text = seen.join('\n');
-    this.possible = this.possible.filter((state) => snapshotOfModel(this.stepper, state).join('\n') === text);
+    this.possible = this.possible.filter((state) => this.snapshot(state).join('\n') === text);
     return this.possible.length;
+  }
+
+  /** What a settled cluster shows of a state, with the ready endpoints of its services. */
+  snapshot(state: State): Snapshot {
+    const endpoints = this.stepper.world.services.map((service) =>
+      endpointLine(service.spec.name, readyEndpoints(this.stepper, state, service)),
+    );
+    return [...snapshotOfModel(this.stepper, state), ...endpoints].sort();
+  }
+
+  /** The API server did not accept a Pod without a controller, because of a quota or a LimitRange. */
+  refuse(name: string): void {
+    const isRefused = (pod: number) => {
+      const { spec } = this.stepper.workloadOf(pod);
+      return spec.kind === 'Pod' && spec.name === name;
+    };
+    for (const state of this.possible) {
+      for (let i = state.count - 1; i >= 0; i--) if (isRefused(state.pods[i]!)) state.removeAt(i);
+    }
   }
 
   apply(event: ClusterEvent): void {
@@ -81,11 +105,13 @@ export class Reference {
           }
         });
       case 'node-failure':
-        return change((next) => (next.head[flag + event.node]! |= NodeFlag.Down));
+        return change((next) => {
+          for (const node of event.nodes) next.head[flag + node]! |= NodeFlag.Down;
+        });
       case 'node-back':
         return this.#steps(
           state,
-          (step, zone) => step === Step.NodeBack && zone === world.zoneOfNode[event.node],
+          (step, zone) => step === Step.NodeBack && zone === world.zoneOfNode[event.nodes[0]!],
         );
       case 'rollout':
       case 'bad-rollout': {

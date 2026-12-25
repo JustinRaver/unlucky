@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { HELP, readArguments, type Arguments } from './cli/args.ts';
-import { readInput } from './cli/input.ts';
+import { readInput, readText } from './cli/input.ts';
+import { Progress } from './cli/progress.ts';
 import { replayAll } from './cli/replay.ts';
 import { findFixes } from './fix/search.ts';
 import { InputError } from './manifest/errors.ts';
+import { applyBaseline } from './report/baseline.ts';
 import { check } from './report/build.ts';
 import { renderGithub } from './report/github.ts';
 import { renderText } from './report/text.ts';
@@ -28,10 +30,14 @@ async function main(): Promise<number> {
   const input = readInput(args);
   const { manifests, nodes } = input;
   if (args.command === 'replay') return replayAll(input, args.search);
-  const report = check(manifests, nodes, args.search, { now: cpuTime });
+  const progress = new Progress();
+  let report = check(manifests, nodes, args.search, { now: cpuTime, onGroup: progress.show });
   if (args.command === 'fix' && report.findings.length > 0) {
+    progress.say('looking for fixes');
     report.fixes = findFixes(manifests, nodes, args.search, cpuTime);
   }
+  progress.clear();
+  if (args.baseline !== null) report = applyBaseline(report, readText(args.baseline), args.baseline);
   process.stdout.write(render(report, args));
   return EXIT[report.verdict];
 }
@@ -46,7 +52,8 @@ function render(report: Report, args: Arguments): string {
   if (args.format === 'json') return `${JSON.stringify(report, null, 2)}\n`;
   if (args.format === 'github') return renderGithub(report);
   const color = process.stdout.isTTY === true && !process.env.NO_COLOR;
-  return renderText(report, { color, verbose: args.verbose });
+  const { columns: width } = process.stdout;
+  return renderText(report, { color, verbose: args.verbose, all: args.all, ...(width ? { width } : {}) });
 }
 
 try {

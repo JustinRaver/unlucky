@@ -1,14 +1,17 @@
 import type { SourceFile } from '../src/manifest/parse.ts';
+import { type Json, type Made, makeWorkload } from './workload.ts';
 
 export type ClusterEvent =
   | { kind: 'rollout' | 'bad-rollout' | 'revert'; workload: number }
-  | { kind: 'drain' | 'uncordon' | 'node-failure' | 'node-back'; node: number }
+  | { kind: 'drain' | 'uncordon'; node: number }
+  /** The failure and the return of a zone hit all of its nodes. */
+  | { kind: 'node-failure' | 'node-back'; nodes: number[] }
   | { kind: 'scale'; workload: number; replicas: number }
   | { kind: 'crash'; workload: number };
 
 export interface Case {
   seed: number;
-  namespace: string;
+  namespaces: string[];
   file: SourceFile;
   events: ClusterEvent[];
 }
@@ -44,21 +47,55 @@ export class Random {
   }
 }
 
-type Json = Record<string, unknown>;
 const HOSTNAME = 'kubernetes.io/hostname';
 const ZONE = 'topology.kubernetes.io/zone';
 
 /** A small random cluster with random workloads and events. The same seed gives the same case. */
 export function generateCase(seed: number): Case {
   const random = new Random(seed);
-  const namespace = `s${seed}`;
-  const own = { 'unlucky.dev/case': namespace };
+  const name = `s${seed}`;
+  const own = { 'unlucky.dev/case': name };
   const isTight = random.chance(0.35);
+  const nodes = makeNodes(random, name, own, isTight);
+  const usesPriority = random.chance(isTight ? 0.7 : 0.1);
+  const count = random.chance(0.12) ? 3 : usesPriority || random.chance(0.4) ? 2 : 1;
+  const namespaces = count > 1 && random.chance(0.2) ? [name, `${name}-b`] : [name];
+  const setting = { own, namespaces, isTight, usesPriority };
+  const workloads = Array.from({ length: count }, (_, index) => makeWorkload(random, setting, index));
+  const objects: Json[] = [
+    ...namespaces.map((namespace) => ({
+      apiVersion: 'v1',
+      kind: 'Namespace',
+      metadata: { name: namespace, labels: own },
+    })),
+    ...(usesPriority ? makePriorities(random, name) : []),
+    ...namespaces.flatMap((namespace) => makeLimits(random, namespace)),
+    ...workloads.flatMap((made) => [
+      made.object,
+      ...makeBudgets(random, made.namespace, made.name),
+      ...(random.chance(0.5) ? [makeService(made.namespace, made.name, { app: made.name })] : []),
+    ]),
+    ...workloads.flatMap(({ autoscaler }) => (autoscaler ? [autoscaler] : [])),
+  ];
+  // One Service and one budget over all workloads of a tier.
+  const { namespace, tier } = workloads[0]!;
+  if (random.chance(0.25)) objects.push(makeService(namespace, 'shared', { tier }));
+  if (random.chance(0.1)) objects.push(makeBudget(random, namespace, 'shared', { tier }));
+  return {
+    seed,
+    namespaces,
+    file: { name: `case-${seed}`, text: JSON.stringify({ kind: 'List', items: [...nodes, ...objects] }) },
+    events: makeEvents(random, workloads, nodes),
+  };
+}
+
+function makeNodes(random: Random, namespace: string, own: Json, isTight: boolean): MadeNode[] {
   const zones = random.int(1, 3);
-  const nodes = Array.from({ length: random.int(2, 4) }, (_, index): Json => {
+  return Array.from({ length: random.int(2, 4) }, (_, index) => {
     const name = `${namespace}-n${index}`;
+    const memory = random.chance(0.5) ? '2Gi' : '8Gi';
     const room = isTight
-      ? { cpu: String(random.int(1, 3)), memory: '8Gi', pods: '110' }
+      ? { cpu: String(random.int(1, 3)), memory, pods: '110' }
       : { cpu: '64', memory: '256Gi', pods: '110' };
     const labels = {
       ...own,
@@ -66,229 +103,57 @@ export function generateCase(seed: number): Case {
       ...(random.chance(0.95) ? { [ZONE]: `${namespace}-z${index % zones}` } : {}),
       ...(random.chance(0.5) ? { disk: 'ssd' } : {}),
     };
-    const taints = random.chance(0.12)
-      ? [{ key: 'team', value: 'a', effect: random.pick(['NoSchedule', 'PreferNoSchedule']) }]
-      : [];
+    const effect = random.pick(['NoSchedule', 'PreferNoSchedule', 'NoExecute']);
+    const taints = random.chance(0.12) ? [{ key: 'team', value: 'a', effect }] : [];
     return {
       apiVersion: 'v1',
       kind: 'Node',
       metadata: { name, labels },
-      spec: { taints },
+      spec: { taints, ...(random.chance(0.05) ? { unschedulable: true } : {}) },
       status: { allocatable: room, capacity: room },
     };
   });
+}
 
-  const usesPriority = random.chance(isTight ? 0.7 : 0.1);
-  const count = usesPriority || random.chance(0.4) ? 2 : 1;
-  const workloads = Array.from({ length: count }, (_, index) =>
-    makeWorkload(random, namespace, own, index, isTight, usesPriority),
-  );
-  const objects: Json[] = [
-    { apiVersion: 'v1', kind: 'Namespace', metadata: { name: namespace } },
-    ...(usesPriority ? makePriorities(random, namespace) : []),
-    ...workloads.flatMap(({ object, name }) => [object, ...makeBudgets(random, namespace, name)]),
-    ...workloads.flatMap(({ autoscaler }) => (autoscaler ? [autoscaler] : [])),
-  ];
-  if (random.chance(0.12)) {
-    const hard = { pods: String(random.int(2, 6)) };
-    objects.push({
-      apiVersion: 'v1',
-      kind: 'ResourceQuota',
-      metadata: { name: 'team', namespace },
-      spec: { hard },
-    });
-  }
+interface MadeNode {
+  metadata: { labels: Record<string, unknown> };
+  spec: { unschedulable?: boolean };
+  [field: string]: unknown;
+}
+
+function makeService(namespace: string, name: string, selector: Json): Json {
   return {
-    seed,
-    namespace,
-    file: { name: `case-${seed}`, text: JSON.stringify({ kind: 'List', items: [...nodes, ...objects] }) },
-    events: makeEvents(random, workloads, nodes.length),
+    apiVersion: 'v1',
+    kind: 'Service',
+    metadata: { name, namespace },
+    spec: { selector, ports: [{ port: 80 }] },
   };
 }
 
-interface Made {
-  name: string;
-  kind: string;
-  object: Json;
-  autoscaler: Json | null;
-  sizes: [number, number];
-}
-
-function makeWorkload(
-  random: Random,
-  namespace: string,
-  own: Json,
-  index: number,
-  isTight: boolean,
-  usesPriority: boolean,
-): Made {
-  const name = `w${index}`;
-  const kind = random.pick([
-    'Deployment',
-    'Deployment',
-    'Deployment',
-    'StatefulSet',
-    'StatefulSet',
-    'DaemonSet',
-    'ReplicaSet',
-    'Pod',
-  ]);
-  const metadata = { name, namespace };
-  const labels = { app: name, tier: random.pick(['a', 'b']) };
-  const spec = {
-    nodeSelector: { ...own, ...(random.chance(0.1) ? { disk: 'ssd' } : {}) },
-    ...(random.chance(0.15) ? { tolerations: [{ key: 'team', operator: 'Exists' }] } : {}),
-    ...(usesPriority ? { priorityClassName: `${namespace}-${random.pick(['low', 'high'])}` } : {}),
-    ...makePlacement(random, labels),
-    containers: [
-      {
-        name: 'main',
-        image: 'registry.example/app',
-        ...(isTight || random.chance(0.2)
-          ? { resources: { requests: { cpu: random.pick(['500m', '1']) } } }
-          : {}),
-      },
-    ],
-  };
-  if (kind === 'Pod') {
-    return {
-      name,
-      kind,
-      object: { apiVersion: 'v1', kind, metadata: { ...metadata, labels }, spec },
-      autoscaler: null,
-      sizes: [1, 1],
-    };
-  }
-  const replicas = random.int(1, 4);
-  const hasAutoscaler = kind !== 'DaemonSet' && kind !== 'ReplicaSet' && random.chance(0.25);
-  const least = random.int(1, 3);
-  const most = least + random.int(1, 2);
-  const minReadySeconds = kind !== 'ReplicaSet' && random.chance(0.1) ? { minReadySeconds: 1 } : {};
-  const object = {
-    apiVersion: 'apps/v1',
-    kind,
-    metadata,
-    spec: {
-      ...(kind === 'DaemonSet' ? {} : { replicas }),
-      ...minReadySeconds,
-      ...makeStrategy(random, kind),
-      selector: { matchLabels: { app: name } },
-      template: { metadata: { labels }, spec },
-    },
-  };
-  const autoscaler = hasAutoscaler
-    ? {
-        apiVersion: 'autoscaling/v2',
-        kind: 'HorizontalPodAutoscaler',
-        metadata,
-        spec: {
-          scaleTargetRef: { apiVersion: 'apps/v1', kind, name },
-          minReplicas: least,
-          maxReplicas: most,
-          metrics: [
-            {
-              type: 'Resource',
-              resource: { name: 'cpu', target: { type: 'Utilization', averageUtilization: 50 } },
-            },
-          ],
-        },
-      }
-    : null;
-  return {
-    name,
-    kind,
-    object,
-    autoscaler,
-    sizes: hasAutoscaler ? [least, most] : [0, kind === 'StatefulSet' ? replicas : 5],
-  };
-}
-
-function makeStrategy(random: Random, kind: string): Json {
-  if (kind === 'Deployment') {
-    if (random.chance(0.15)) return { strategy: { type: 'Recreate' } };
-    if (random.chance(0.3)) return {};
-    const maxSurge = random.pick([0, 1, 2, '25%', '50%', '100%']);
-    const choices = maxSurge === 0 ? [1, 2, '25%', '50%'] : [0, 1, 2, '25%', '34%', '50%'];
-    return {
-      strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge, maxUnavailable: random.pick(choices) } },
-    };
-  }
-  if (kind === 'StatefulSet') {
-    return {
-      serviceName: 'none',
-      ...(random.chance(0.4) ? { podManagementPolicy: 'Parallel' } : {}),
-      ...(random.chance(0.15)
-        ? { updateStrategy: { type: 'RollingUpdate', rollingUpdate: { partition: random.int(1, 2) } } }
-        : {}),
-    };
-  }
-  if (kind === 'DaemonSet' && random.chance(0.4)) {
-    return {
-      updateStrategy: {
-        type: 'RollingUpdate',
-        rollingUpdate: { maxUnavailable: random.pick([1, 2, '50%']) },
-      },
-    };
-  }
-  return {};
-}
-
-function makePlacement(random: Random, labels: { app: string; tier: string }): Json {
-  const mine = { matchLabels: { app: labels.app } };
-  const key = random.pick([HOSTNAME, HOSTNAME, ZONE]);
+/** Quotas always limit the number of pods, too, because this number shows when their status is up to date. */
+function makeLimits(random: Random, namespace: string): Json[] {
+  const objects: Json[] = [];
+  const add = (kind: string, spec: Json) =>
+    objects.push({ apiVersion: 'v1', kind, metadata: { name: 'team', namespace }, spec });
   const roll = random.next();
-  if (roll < 0.18) {
-    const labelSelector = random.chance(0.7) ? mine : { matchLabels: { tier: labels.tier } };
-    return {
-      affinity: {
-        podAntiAffinity: {
-          requiredDuringSchedulingIgnoredDuringExecution: [{ topologyKey: key, labelSelector }],
-        },
-      },
-    };
+  if (roll < 0.1) add('ResourceQuota', { hard: { pods: String(random.int(2, 6)) } });
+  else if (roll < 0.2) {
+    const cpu = { [random.pick(['cpu', 'requests.cpu'])]: random.pick(['1', '2', '3']) };
+    const memory = random.chance(0.3) ? { 'requests.memory': random.pick(['1Gi', '3Gi']) } : {};
+    add('ResourceQuota', { hard: { pods: '20', ...cpu, ...memory } });
   }
-  if (roll < 0.25) {
-    return {
-      affinity: {
-        podAffinity: {
-          requiredDuringSchedulingIgnoredDuringExecution: [{ topologyKey: ZONE, labelSelector: mine }],
-        },
-      },
-    };
+  if (random.chance(roll < 0.2 ? 0.6 : 0.06)) {
+    const item = random.pick<Json>([
+      { defaultRequest: { cpu: '250m', memory: '256Mi' } },
+      { default: { cpu: '500m' }, defaultRequest: { cpu: '250m' } },
+      { default: { cpu: '500m', memory: '512Mi' } },
+      { max: { cpu: '750m' } },
+      { min: { cpu: '300m' }, defaultRequest: { cpu: '300m' } },
+      { default: { cpu: '1' }, defaultRequest: { cpu: '500m' }, maxLimitRequestRatio: { cpu: '2' } },
+    ]);
+    add('LimitRange', { limits: [{ type: 'Container', ...item }] });
   }
-  if (roll < 0.5) {
-    const constraint = {
-      maxSkew: random.int(1, 2),
-      topologyKey: key,
-      whenUnsatisfiable: random.chance(0.85) ? 'DoNotSchedule' : 'ScheduleAnyway',
-      labelSelector: mine,
-    };
-    return {
-      topologySpreadConstraints: [
-        {
-          ...constraint,
-          ...(constraint.whenUnsatisfiable === 'DoNotSchedule' && random.chance(0.2)
-            ? { minDomains: random.int(1, 3) }
-            : {}),
-          ...(random.chance(0.3) ? { nodeTaintsPolicy: 'Honor' } : {}),
-          ...(random.chance(0.2) ? { matchLabelKeys: ['pod-template-hash'] } : {}),
-        },
-      ],
-    };
-  }
-  if (roll < 0.58) {
-    const requirement = { key: 'disk', operator: random.pick(['Exists', 'DoesNotExist']) };
-    return {
-      affinity: {
-        nodeAffinity: {
-          requiredDuringSchedulingIgnoredDuringExecution: {
-            nodeSelectorTerms: [{ matchExpressions: [requirement] }],
-          },
-        },
-      },
-    };
-  }
-  return {};
+  return objects;
 }
 
 function makePriorities(random: Random, namespace: string): Json[] {
@@ -312,28 +177,32 @@ function makePriorities(random: Random, namespace: string): Json[] {
 
 function makeBudgets(random: Random, namespace: string, app: string): Json[] {
   if (random.chance(0.4)) return [];
+  const names = random.chance(0.06) ? [app, `${app}-second`] : [app];
+  return names.map((name) => makeBudget(random, namespace, name, { app }));
+}
+
+function makeBudget(random: Random, namespace: string, name: string, matchLabels: Json): Json {
   const amounts = [
     { minAvailable: random.int(0, 3) },
     { minAvailable: random.pick(['50%', '75%', '100%']) },
     { maxUnavailable: random.int(0, 2) },
     { maxUnavailable: random.pick(['25%', '50%']) },
   ];
-  const budget = (name: string): Json => ({
+  return {
     apiVersion: 'policy/v1',
     kind: 'PodDisruptionBudget',
     metadata: { name, namespace },
     spec: {
       ...random.pick(amounts),
       ...(random.chance(0.3) ? { unhealthyPodEvictionPolicy: 'AlwaysAllow' } : {}),
-      selector: { matchLabels: { app } },
+      selector: { matchLabels },
     },
-  });
-  return random.chance(0.06) ? [budget(app), budget(`${app}-second`)] : [budget(app)];
+  };
 }
 
-function makeEvents(random: Random, workloads: Made[], nodes: number): ClusterEvent[] {
+function makeEvents(random: Random, workloads: Made[], nodes: MadeNode[]): ClusterEvent[] {
   const events: ClusterEvent[] = [];
-  const cordoned = new Set<number>();
+  const cordoned = new Set([...nodes.keys()].filter((node) => nodes[node]!.spec.unschedulable));
   const down = new Set<number>();
   const broken = new Set<number>();
   const pickWhere = (test: (workload: Made) => boolean) => {
@@ -341,7 +210,7 @@ function makeEvents(random: Random, workloads: Made[], nodes: number): ClusterEv
     return matching.length > 0 ? random.pick(matching) : null;
   };
   while (events.length < EVENTS) {
-    const node = random.int(0, nodes - 1);
+    const node = random.int(0, nodes.length - 1);
     switch (
       random.pick([
         'rollout',
@@ -352,6 +221,7 @@ function makeEvents(random: Random, workloads: Made[], nodes: number): ClusterEv
         'drain',
         'uncordon',
         'node-failure',
+        'zone-failure',
         'node-back',
         'scale',
         'scale',
@@ -387,11 +257,20 @@ function makeEvents(random: Random, workloads: Made[], nodes: number): ClusterEv
       case 'node-failure':
         if (down.size > 0) break;
         down.add(node);
-        events.push({ kind: 'node-failure', node });
+        events.push({ kind: 'node-failure', nodes: [node] });
         break;
+      case 'zone-failure': {
+        const zoneOf = (index: number) => nodes[index]!.metadata.labels[ZONE] ?? index;
+        if (down.size > 0) break;
+        const zone = [...nodes.keys()].filter((other) => zoneOf(other) === zoneOf(node));
+        zone.forEach((other) => down.add(other));
+        events.push({ kind: 'node-failure', nodes: zone });
+        break;
+      }
       case 'node-back':
-        if (!down.delete(node)) break;
-        events.push({ kind: 'node-back', node });
+        if (down.size === 0) break;
+        events.push({ kind: 'node-back', nodes: [...down] });
+        down.clear();
         break;
       case 'scale': {
         const workload = pickWhere(({ kind }) => kind !== 'Pod' && kind !== 'DaemonSet');

@@ -13,6 +13,7 @@ export interface Everything {
   budgets: KubeObject[];
   quotas: KubeObject[];
   autoscalers: KubeObject[];
+  endpointSlices: KubeObject[];
 }
 
 export interface Expectations {

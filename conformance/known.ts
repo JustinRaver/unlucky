@@ -1,0 +1,58 @@
+import type { Snapshot } from '../src/replay/snapshot.ts';
+
+/** Three things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
+export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice';
+
+export interface Facts {
+  /**
+   * Budgets whose status belongs to another size of their workloads: the controller of budgets watches the pods,
+   * not the size of a workload, so a new size that changes no pod at once leaves the status as it was.
+   */
+  oldBudgets: ReadonlySet<string>;
+  /**
+   * The pods need more than a quota allows. The quota controller adds up the pods of its cache. When it misses a
+   * pod that has just been created, it writes a usage that is too low, and the API server lets in too many.
+   */
+  exceedsQuota: boolean;
+  /**
+   * Pods of StatefulSets that were replaced twice. The controller deletes pods by name, without their UID: when
+   * its cache still shows the old pod, it deletes the new one that has just taken the name.
+   * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go
+   */
+  replacedTwice: ReadonlySet<string>;
+}
+
+/** The known reason why the cluster is in none of the states that the model allows, or `null`. */
+export function explainDifference(seen: Snapshot, allowed: Snapshot[], facts: Facts): Known | null {
+  const isOldBudget = (line: string) =>
+    facts.oldBudgets.has(/^PodDisruptionBudget\/(\S+)/.exec(line)?.[1] ?? '');
+  const isSame = (ignored: (line: string) => boolean) => {
+    const own = keep(seen, ignored);
+    return allowed.some((model) => keep(model, ignored).join('\n') === own.join('\n'));
+  };
+  if (facts.oldBudgets.size > 0 && isSame(isOldBudget)) return 'old-budget';
+  // What follows from the number of pods is different as well.
+  const isTotal = (line: string) => /^(PodDisruptionBudget|Service)\//.test(line);
+  const isTwice = (line: string) => facts.replacedTwice.has(/^pod StatefulSet\/(\S+)/.exec(line)?.[1] ?? '');
+  if (facts.replacedTwice.size > 0 && isSame((line) => isTotal(line) || isTwice(line)))
+    return 'replaced-twice';
+  const hasOnlyMorePods = (model: Snapshot) => {
+    const { more, less } = compareLines(keep(seen, isTotal), keep(model, isTotal));
+    return less.length === 0 && more.length > 0 && more.every((line) => line.startsWith('pod '));
+  };
+  return facts.exceedsQuota && allowed.some(hasOnlyMorePods) ? 'exceeded-quota' : null;
+}
+
+function keep(lines: Snapshot, ignored: (line: string) => boolean): Snapshot {
+  return lines.filter((line) => !ignored(line));
+}
+
+function compareLines(seen: Snapshot, model: Snapshot): { more: string[]; less: string[] } {
+  const less = [...model];
+  const more = seen.filter((line) => {
+    const index = less.indexOf(line);
+    if (index >= 0) less.splice(index, 1);
+    return index < 0;
+  });
+  return { more, less };
+}
