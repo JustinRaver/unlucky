@@ -1,6 +1,6 @@
 import type { Fix } from '../fix/search.ts';
 import { Painter, wrap } from './layout.ts';
-import { renderNotes } from './notes.ts';
+import { renderNotes, renderUnfinished, shorten } from './notes.ts';
 import type { Finding, FindingKind, Report, StoryStep, StoryTrace } from './types.ts';
 import { count, listOf } from './words.ts';
 
@@ -264,16 +264,9 @@ class TextReport {
   }
 
   #unfinished(): string {
-    const parts = {
-      search: (names: string) => `${names}: there may be a longer or another way`,
-      'shared-room': (names: string) =>
-        `how the pods of ${names} take each other's room; the search looked at them one by one, as if the others stay out of the way`,
-      'unlikely-placements': (names: string) => `${names} with placements that the scheduler avoids`,
-      'blocked-drains': (names: string) => `what a drain that never ends does to ${names}`,
-    };
-    const lines = [`${this.#paint.warn('?')} ${this.#paint.bold('Not finished')}`];
-    for (const { workloads, part } of this.#report.unfinished) {
-      lines.push(...wrap(`${parts[part](shorten(workloads, this.#options.all))}.`, this.#width, '  - '));
+    const lines = [`${this.#paint.warn('?')} ${this.#paint.bold('Not searched to the end:')}`];
+    for (const text of renderUnfinished(this.#report, this.#options.all)) {
+      lines.push(...wrap(text, this.#width, '  - '));
     }
     const { maxSeconds, maxStates } = this.#report.bounds;
     const limits = `The limits are ${maxSeconds} seconds (--max-seconds) and ${count(maxStates, 'state')} (--max-states); a lower --budget needs less.`;
@@ -335,12 +328,6 @@ function describeHits(events: string[]): string {
   };
   const hits = Object.entries(words).flatMap(([event, word]) => (events.includes(event) ? [word] : []));
   return listOf(hits.slice(0, 2), 'or') || 'event';
-}
-
-function shorten(names: string[], all: boolean): string {
-  const most = 8;
-  if (all || names.length <= most + 1) return listOf(names);
-  return `${names.slice(0, most).join(', ')} and ${names.length - most} more`;
 }
 
 function placeOf({ object: { source, line, namespace } }: Finding): string {

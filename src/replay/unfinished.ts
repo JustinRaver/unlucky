@@ -29,7 +29,7 @@ export function unfinishedWork(everything: Everything, expected: Expectations): 
     staleStatus(everything, expected) ??
     first(everything.nodes, (node) => staleTaints(node, expected.silentNodes)) ??
     first(everything.pods, (pod) => podOnItsWay(pod, expected)) ??
-    first(everything.quotas, (quota) => staleQuota(quota, everything)) ??
+    first(everything.quotas, (quota) => staleQuota(quota, everything, expected.silentNodes)) ??
     first(everything.autoscalers, (autoscaler) => sizeOutOfRange(autoscaler, everything))
   );
 }
@@ -70,8 +70,10 @@ function staleTaints({ metadata, spec }: KubeObject, silentNodes: ReadonlySet<st
 function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations): string | null {
   const { metadata, spec, status } = pod;
   const marks = metadata.annotations ?? {};
-  if (marks[MARK.frozen]) {
-    if (!silentNodes.has(String(spec?.nodeName))) return null;
+  const isSilent = silentNodes.has(String(spec?.nodeName));
+  // A pod that tolerates a dead node can also come to it later.
+  if (marks[MARK.frozen] || isSilent) {
+    if (!isSilent) return null;
     if (isPodReady(pod)) return 'is not marked as unready yet';
     return !metadata.deletionTimestamp && mustLeave(pod) ? 'waits for its eviction from a dead node' : null;
   }
@@ -98,12 +100,18 @@ function mustLeave({ spec }: KubeObject): boolean {
   return Math.min(...matching.map(({ tolerationSeconds }) => tolerationSeconds ?? Infinity)) < SOON_SECONDS;
 }
 
-function staleQuota({ metadata, status }: KubeObject, { pods }: Everything): string | null {
+function staleQuota(
+  { metadata, status }: KubeObject,
+  { pods }: Everything,
+  silentNodes: ReadonlySet<string>,
+): string | null {
   const { used, hard } = (status ?? {}) as { used?: Record<string, string>; hard?: Record<string, string> };
   if (used?.pods === undefined || hard?.pods === undefined) return null;
   const own = pods.filter((pod) => pod.metadata.namespace === metadata.namespace);
   const counted = own.filter(
-    (pod) => !(pod.metadata.deletionTimestamp && pod.metadata.annotations?.[MARK.frozen]),
+    (pod) =>
+      !pod.metadata.deletionTimestamp ||
+      !(pod.metadata.annotations?.[MARK.frozen] || silentNodes.has(String(pod.spec?.nodeName))),
   );
   if (Number(used.pods) !== counted.length) return `says ${used.pods} pods, but there are ${counted.length}`;
   return null;

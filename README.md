@@ -59,7 +59,8 @@ replicas, other rollout limits, another budget, spread and affinity rules, limit
     args: --nodes 5
 ```
 
-Findings become annotations on the lines of the manifests, and the job fails when there is one. To accept what is
+Findings become annotations on the lines of the manifests, one more annotation has the bounds and the notes, and the
+job fails when there is a finding. To accept what is
 there today and fail only for something new, commit a baseline:
 
 ```sh

@@ -1,21 +1,38 @@
-import { headline, renderText } from './text.ts';
+import { renderNotes, renderUnfinished } from './notes.ts';
+import { headline } from './text.ts';
 import type { Finding, Report } from './types.ts';
+import { count } from './words.ts';
 
 /**
- * The report for the log, and workflow commands, which GitHub Actions shows as annotations on the lines of a
- * pull request. https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
+ * Workflow commands, which GitHub Actions shows as annotations on the lines of a pull request and in the log.
+ * https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
  */
 export function renderGithub(report: Report): string {
-  const lines = report.findings
+  const findings = report.findings
     .filter(({ known }) => !known)
     .map((finding) =>
       command(finding.unlikely === null ? 'error' : 'notice', placeOf(finding), describe(finding)),
     );
-  if (report.verdict !== 'broken') {
-    const title = report.verdict === 'holds' ? 'unlucky found no unlucky day' : 'unlucky did not finish';
-    lines.push(command(report.verdict === 'holds' ? 'notice' : 'warning', { title }, report.covered));
-  }
-  return `${renderText(report, { color: false, verbose: false, all: false, width: 110 })}\n${lines.join('\n')}\n`;
+  return `${[...findings, summary(report)].join('\n')}\n`;
+}
+
+const TITLES = {
+  holds: 'unlucky found no unlucky day',
+  broken: 'unlucky found an unlucky day',
+  unfinished: 'unlucky did not finish',
+};
+
+/** One annotation for the rest, because GitHub shows only ten of a kind for each step. */
+function summary(report: Report): string {
+  const known = report.findings.filter((finding) => finding.known).length;
+  const text = [
+    ...(known > 0 ? [`${count(known, 'finding')} known from the baseline.`] : []),
+    ...renderUnfinished(report, false).map((text) => `Not searched to the end: ${text}`),
+    report.covered,
+    ...renderNotes(report, false).map(({ text, indent }) => ' '.repeat(indent) + text),
+  ];
+  const kind = report.verdict === 'unfinished' ? 'warning' : 'notice';
+  return command(kind, { title: TITLES[report.verdict] }, text.join('\n'));
 }
 
 function placeOf(finding: Finding): Record<string, string> {
