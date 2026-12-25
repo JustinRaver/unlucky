@@ -90,6 +90,7 @@ function describeFinding(
       return {
         kind: 'outage',
         object: refToService(service.spec),
+        title: titleOf(service.spec.standsFor ?? 'Service', service.spec),
         ready: readyEndpoints(stepper, end, service),
         minReady: service.minReady,
         ...common,
@@ -102,14 +103,14 @@ function describeFinding(
       const node = trace.steps.findLast(({ step }) => step === Step.Drain)?.subject;
       const why = explainer.whyDrainsAreStuck(last);
       const budget = world.budgets.find(({ spec }) =>
-        why.some((text) => text.includes(`PodDisruptionBudget/${spec.name} `)),
+        why.some((text) => text.includes(`PodDisruptionBudget/${spec.title} `)),
       );
-      const subject = budget
-        ? refTo('PodDisruptionBudget', budget.spec)
-        : refTo(world.workloads[0]!.spec.kind, world.workloads[0]!.spec);
+      const kind = budget ? 'PodDisruptionBudget' : world.workloads[0]!.spec.kind;
+      const subject = budget ? budget.spec : world.workloads[0]!.spec;
       return {
         kind: 'stuck-drain',
-        object: subject,
+        object: refTo(kind, subject),
+        title: titleOf(kind, subject),
         ...(node === undefined ? {} : { node: world.nodes[node]!.name }),
         ...common,
         why,
@@ -124,6 +125,7 @@ function describeFinding(
       return {
         kind: isRollout ? 'stuck-rollout' : 'stuck-workload',
         object: refTo(workload.spec.kind, workload.spec),
+        title: titleOf(workload.spec.kind, workload.spec),
         ...common,
         why: explainer.whyWorkloadIsStuck(explainer.settle(end), workload),
       };
@@ -136,6 +138,7 @@ export function cannotStart({ stepper, state, workload }: Blocked): Finding {
   return {
     kind: 'cannot-start',
     object: refTo(workload.kind, workload),
+    title: titleOf(workload.kind, workload),
     events: 0,
     onePod: false,
     unlikely: null,
@@ -209,7 +212,7 @@ function placements({ world, codec }: Stepper, { start }: Trace): Placement[] {
   for (let i = 0; i < start.count; i++) {
     const pod = start.pods[i]!;
     if (codec.phase(pod) === Phase.Unscheduled) continue;
-    const workload = world.workloads[world.kinds[codec.kind(pod)]!.workload]!.spec.name;
+    const workload = world.workloads[world.kinds[codec.kind(pod)]!.workload]!.spec.title;
     const node = world.nodes[codec.node(pod)]!.name;
     const known = amounts.get(`${workload}/${node}`);
     if (known) known.pods++;
@@ -220,6 +223,10 @@ function placements({ world, codec }: Stepper, { start }: Trace): Placement[] {
 
 export function refToService(service: Service): ObjectRef {
   return refTo(service.standsFor ?? 'Service', service);
+}
+
+function titleOf(kind: string, { title }: { title: string }): string {
+  return `${kind}/${title}`;
 }
 
 function refTo(kind: string, spec: Omit<ObjectRef, 'kind'>): ObjectRef {

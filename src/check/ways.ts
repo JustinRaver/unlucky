@@ -1,4 +1,4 @@
-import type { Manifests, NodeSpec } from '../manifest/types.ts';
+import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
 import { initialStates, type InitialStates } from '../model/initial.ts';
 import type { ModelOptions } from '../model/options.ts';
 import { reduceCluster } from '../model/reduce.ts';
@@ -58,20 +58,17 @@ export class GroupSearch {
     this.#options = options;
   }
 
-  /** The workloads as `Kind/name`. */
-  get names(): string[] {
-    return this.#manifests.workloads.map(({ kind, name }) => `${kind}/${name}`);
+  get workloads(): Workload[] {
+    return this.#manifests.workloads;
   }
 
   /** `stopAtFirst` answers only whether there is a way at all. */
   run(stopAtFirst = false): GroupResult {
     const full = this.#fullStepper(this.#options.likelyOnly);
     const start = this.#start(full);
-    if (!start.complete) return { ways: [], cannotStart: null, ...this.#totals(false) };
-    if (start.states.length === 0) {
-      // Taking the best node each time can lead to a dead end that another choice avoids.
-      const stuck = this.#options.likelyOnly ? this.#start(this.#fullStepper(false)).stuck : start.stuck;
-      return { ways: [], cannotStart: stuck && { stepper: full, state: stuck }, ...this.#totals(true) };
+    if (!start.complete || start.states.length === 0) {
+      const { stuck, complete } = start;
+      return { ways: [], cannotStart: stuck && { stepper: full, state: stuck }, ...this.#totals(complete) };
     }
     const reduced = this.#options.likelyOnly ? null : this.#reducedStepper(full);
     const limits = this.#limits({ stopAtFirst });
@@ -136,7 +133,10 @@ export class GroupSearch {
   /** The number of placements can be far too large already, so the limits hold here, too. */
   #start(stepper: Stepper): InitialStates {
     const { allowance } = this.#options;
-    return initialStates(stepper, (visited) => visited <= allowance.states && allowance.hasTime());
+    const start = initialStates(stepper, (visited) => visited <= allowance.states && allowance.hasTime());
+    if (!start.complete || start.states.length > 0 || !stepper.filter.preferredNodes) return start;
+    // Taking the best node each time can lead to a dead end that another choice avoids.
+    return this.#start(this.#fullStepper(false));
   }
 
   #search(stepper: Stepper, limits: SearchLimits, initial?: State[]): SearchResult {

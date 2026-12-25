@@ -20,7 +20,7 @@ export function openWindow(stepper: Stepper, state: State): string {
     const flags = flagsOf(codec.node(pod));
     if (flags & NodeFlag.Detected && unreachableSeconds !== null) waiting.add(unreachableSeconds);
     const isOnItsWay = (phase === Phase.Bound || phase === Phase.Unready) && !stepper.isBroken(state, pod);
-    if (isOnItsWay && !(flags & NodeFlag.Down)) starting.add(spec.name);
+    if (isOnItsWay && !(flags & NodeFlag.Down)) starting.add(spec.title);
   }
   if (unnoticed.length > 0) {
     return `within about 50 seconds, before Kubernetes notices that ${unnoticed.join(' and ')} ${unnoticed.length === 1 ? 'is' : 'are'} dead`;

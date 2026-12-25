@@ -36,7 +36,7 @@ export function lineOfModelPod({ world, codec }: Stepper, pod: number): string {
   const own = spec.kind === 'StatefulSet' ? ordinal : null;
   const isWaiting = phase === Phase.Unscheduled;
   const state = isWaiting && spec.kind === 'DaemonSet' ? waitingFor(name) : PHASE_NAMES[phase]!;
-  return podLine(`${spec.kind}/${spec.name}`, own, revision, isWaiting ? '' : name, state);
+  return podLine(`${spec.kind}/${spec.title}`, own, revision, isWaiting ? '' : name, state);
 }
 
 export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
@@ -48,11 +48,11 @@ export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
   for (const workload of world.workloads) {
     if (workload.spec.kind === 'Pod' || workload.spec.kind === 'DaemonSet') continue;
     const replicas = state.head[codec.offset(workload) + Word.Replicas]!;
-    lines.push(`${workload.spec.kind}/${workload.spec.name} wants ${replicas}`);
+    lines.push(`${workload.spec.kind}/${workload.spec.title} wants ${replicas}`);
   }
   for (const budget of comparableBudgets(world)) {
     const { disruptionsAllowed } = budgetStatus(world, codec, state, budget);
-    lines.push(`PodDisruptionBudget/${budget.spec.name} allows ${disruptionsAllowed}`);
+    lines.push(`PodDisruptionBudget/${budget.spec.title} allows ${disruptionsAllowed}`);
   }
   return lines.sort();
 }
@@ -82,17 +82,20 @@ export function lineOfClusterPod(world: World, { replicaSets }: Observed, pod: K
   const kind = deployment ? 'Deployment' : (owner?.kind ?? 'Pod');
   const name = deployment ?? owner?.name ?? pod.metadata.name;
   const phase = phaseOf(pod);
-  if (phase === 'stopping') {
-    const { namespace } = pod.metadata;
-    const workload = world.workloads.find(
-      ({ spec }) => spec.kind === kind && spec.name === name && spec.namespace === namespace,
-    );
-    if (workload && !workload.keepsTerminating) return null;
-  }
+  const workload = world.workloads.find(
+    ({ spec }) => spec.kind === kind && spec.name === name && spec.namespace === pod.metadata.namespace,
+  );
+  if (phase === 'stopping' && workload && !workload.keepsTerminating) return null;
   const ordinal = kind === 'StatefulSet' ? Number(pod.metadata.name.split('-').at(-1)) : null;
   const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
   const state = phase === 'waiting' && kind === 'DaemonSet' ? waitingFor(targetOf(pod)) : phase;
-  return podLine(`${kind}/${name}`, ordinal, revision, String(pod.spec?.nodeName ?? ''), state);
+  return podLine(
+    `${kind}/${workload?.spec.title ?? name}`,
+    ordinal,
+    revision,
+    String(pod.spec?.nodeName ?? ''),
+    state,
+  );
 }
 
 export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
@@ -102,14 +105,25 @@ export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
     if (line !== null) lines.push(line);
   }
   for (const { kind, metadata, spec } of observed.scaled) {
-    lines.push(`${kind}/${metadata.name} wants ${Number(spec?.replicas)}`);
+    const own = world.workloads.find(
+      (workload) => workload.spec.kind === kind && isNamed(workload, metadata),
+    );
+    lines.push(`${kind}/${own?.spec.title ?? metadata.name} wants ${Number(spec?.replicas)}`);
   }
-  const budgets = new Set(comparableBudgets(world).map(({ spec }) => spec.name));
+  const budgets = comparableBudgets(world);
   for (const { metadata, status } of observed.budgets) {
-    if (!budgets.has(metadata.name)) continue;
-    lines.push(`PodDisruptionBudget/${metadata.name} allows ${Number(status?.disruptionsAllowed ?? 0)}`);
+    const own = budgets.find((budget) => isNamed(budget, metadata));
+    if (!own) continue;
+    lines.push(`PodDisruptionBudget/${own.spec.title} allows ${Number(status?.disruptionsAllowed ?? 0)}`);
   }
   return lines.sort();
+}
+
+function isNamed(
+  { spec }: { spec: { namespace: string; name: string } },
+  { namespace = 'default', name }: KubeObject['metadata'],
+): boolean {
+  return spec.namespace === namespace && spec.name === name;
 }
 
 export function isPodReady(pod: KubeObject): boolean {

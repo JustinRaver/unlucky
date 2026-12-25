@@ -73,6 +73,8 @@ export interface Finding {
   kind: FindingKind;
   /** The service that goes down, or the workload that gets stuck. */
   object: ObjectRef;
+  /** The object as the sentences name it: with its namespace when the name exists in several. */
+  title: string;
   /** For an outage: ready pods at the end and the minimum that was asked for. */
   ready?: number;
   minReady?: number;

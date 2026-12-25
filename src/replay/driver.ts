@@ -326,16 +326,23 @@ export class Driver {
     await Promise.all(nodes.map((node) => this.silence(node)));
   }
 
+  /** The kubelet completes the deletions that waited for it, and then the node takes pods again. */
   async bringBack(node: string, pods: KubeObject[]): Promise<void> {
+    const { api } = this.#cluster;
+    const own = podsOn(node, pods);
+    for (const { metadata } of own.filter((pod) => pod.metadata.deletionTimestamp)) {
+      await api.request('DELETE', api.path('Pod', metadata.namespace!, metadata.name), {
+        gracePeriodSeconds: 0,
+      });
+    }
+    await this.untilQuiet();
     if (this.#silent.delete(node)) {
       await this.#holdLease(node, null, 1);
       await this.#setNodeReady(node);
     }
     // The containers start again, so for a moment none of them is ready.
-    for (const pod of podsOn(node, pods)) {
-      // The kubelet completes the deletions that waited for it.
-      if (pod.metadata.deletionTimestamp) await this.annotate(pod, MARK.finish, 'true');
-      else await this.crash(pod);
+    for (const pod of own.filter((pod) => !pod.metadata.deletionTimestamp)) {
+      await this.crash(pod);
       await this.annotate(pod, MARK.frozen, null);
     }
   }

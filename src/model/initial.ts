@@ -1,12 +1,15 @@
 import { NodeFlag, Phase, type State, Word } from './state.ts';
 import type { Stepper } from './stepper.ts';
 import { Step } from './steps.ts';
-import { kindOf, type ModelWorkload } from './world.ts';
+import { kindOf } from './world.ts';
 
 export interface InitialStates {
   /** Canonical states in which every pod runs and is ready. */
   states: State[];
-  /** A state from which the scheduler cannot place the rest of the pods, when there is no other. */
+  /**
+   * When no state is ready: one from which the scheduler gets no further, in which as many workloads as possible, in
+   * the order of the manifests, have all their pods. So the next one is to blame: with these it cannot start.
+   */
   stuck: State | null;
   /** False when `mayContinue` ended the enumeration. */
   complete: boolean;
@@ -31,7 +34,7 @@ export function initialStates(
       finishStart(stepper, state);
       ready.set(keyOf(state), state);
     }
-    if (outcome.placed.length === 0) stuck ??= outcome.stuck;
+    stuck = furthest(stepper, stuck, outcome.stuck);
   }
   return { states: [...ready.values()], stuck: ready.size === 0 ? stuck : null, complete: true };
 }
@@ -103,22 +106,34 @@ function place(
     });
     if (moves > 0) continue;
     if (isComplete(stepper, state)) placed.push(state);
-    else stuck ??= state;
+    else stuck = furthest(stepper, stuck, state);
   }
   stepper.filter = filter;
   return { placed, stuck, complete };
 }
 
-function isComplete({ codec, world }: Stepper, state: State): boolean {
-  for (let i = 0; i < state.count; i++) if (codec.phase(state.pods[i]!) === Phase.Unscheduled) return false;
-  return world.workloads.every((workload: ModelWorkload) => {
-    if (workload.spec.kind === 'DaemonSet') return true;
-    let pods = 0;
+function isComplete(stepper: Stepper, state: State): boolean {
+  return firstWaiting(stepper, state) < 0;
+}
+
+/** Index of the first workload with a pod that has no node or that a quota refused; -1 when all pods run. */
+export function firstWaiting({ codec, world }: Stepper, state: State): number {
+  return world.workloads.findIndex((workload) => {
+    let placed = 0;
     for (let i = 0; i < state.count; i++) {
-      if (world.kinds[codec.kind(state.pods[i]!)]!.workload === workload.index) pods++;
+      const pod = state.pods[i]!;
+      if (world.kinds[codec.kind(pod)]!.workload !== workload.index) continue;
+      if (codec.phase(pod) === Phase.Unscheduled) return true;
+      placed++;
     }
-    return pods === state.head[codec.offset(workload) + Word.Replicas];
+    const isDaemonSet = workload.spec.kind === 'DaemonSet';
+    return !isDaemonSet && placed < state.head[codec.offset(workload) + Word.Replicas]!;
   });
+}
+
+function furthest(stepper: Stepper, known: State | null, state: State | null): State | null {
+  if (!known || !state) return known ?? state;
+  return firstWaiting(stepper, state) > firstWaiting(stepper, known) ? state : known;
 }
 
 function finishStart(stepper: Stepper, state: State): void {

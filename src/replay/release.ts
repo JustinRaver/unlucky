@@ -1,5 +1,6 @@
-import { NodeFlag, type State } from '../model/state.ts';
+import { NodeFlag, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
+import { allowedSize } from '../model/world.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { type Driver, observe, podsOn } from './driver.ts';
@@ -8,8 +9,8 @@ import { HOLD_SECONDS, MARK } from './stages.ts';
 
 /**
  * Lets everything happen that the story still held back: pods start and stop, Kubernetes notices dead nodes and evicts
- * their pods, finished drains give their node back, and dead nodes return if the options say so. Whatever is stuck
- * after that is stuck for ever.
+ * their pods, finished drains give their node back, autoscalers go back between their limits, and dead nodes return if
+ * the options say so. Whatever is stuck after that is stuck for ever.
  */
 export class Release {
   readonly #cluster: KwokCluster;
@@ -36,6 +37,12 @@ export class Release {
           return flags & flag && !(flags & without);
         })
         .map(({ name }) => name);
+    for (const workload of world.workloads) {
+      const { kind, namespace, name } = workload.spec;
+      const now = last.head[codec.offset(workload) + Word.Replicas]!;
+      const replicas = allowedSize(workload, now);
+      if (replicas !== now) await this.#cluster.api.patch(kind, namespace, name, { spec: { replicas } });
+    }
     const down = nodesWith(NodeFlag.Down);
     await this.#driver.silenceAll(nodesWith(NodeFlag.Down, NodeFlag.Detected));
     await this.#openGates(new Set(down));

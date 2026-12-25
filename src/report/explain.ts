@@ -107,7 +107,7 @@ export class Explainer {
     });
     reasons.push(...[...new Set([...lost, ...broken])].map((text) => `${capitalize(text)}.`));
     if (spec.kind === 'Pod' && existing === 0) {
-      reasons.push(`Pod/${spec.name} has no controller, so nothing creates it again.`);
+      reasons.push(`Pod/${spec.title} has no controller, so nothing creates it again.`);
     } else if (spec.kind === 'StatefulSet' && broken.length > 0) {
       reasons.push(
         `The StatefulSet controller waits until this pod is ready and does not replace it, also after the revert; somebody has to delete it by hand.`,
@@ -119,14 +119,14 @@ export class Explainer {
         reasons.push(`${this.#quotaNames(workload)} is used up, so no new pod can be created.`);
       }
       reasons.push(
-        `Deployment/${spec.name} may not delete an old pod before a new one is ready (${this.#narrator.limits(state, workload)}).`,
+        `Deployment/${spec.title} may not delete an old pod before a new one is ready (${this.#narrator.limits(state, workload)}).`,
       );
     }
     if (reasons.length === 0 && !hasWantedState(this.#stepper, state, workload)) {
       reasons.push(
         hasBrokenTarget(this.#stepper, state, workload)
-          ? `${spec.kind}/${spec.name} is on a broken version.`
-          : `No controller has anything left to do, but ${spec.kind}/${spec.name} does not have its wanted state.`,
+          ? `${spec.kind}/${spec.title} is on a broken version.`
+          : `No controller has anything left to do, but ${spec.kind}/${spec.title} does not have its wanted state.`,
       );
     }
     return reasons;
@@ -211,13 +211,13 @@ export class Explainer {
   #refusal(state: State, budgets: ModelBudget[], verdict: Eviction): string {
     const { world, codec } = this.#stepper;
     if (verdict === Eviction.TwoBudgets) {
-      const names = budgets.map((budget) => `PodDisruptionBudget/${budget.spec.name}`);
+      const names = budgets.map((budget) => `PodDisruptionBudget/${budget.spec.title}`);
       return `${listOf(names)} select it, and the eviction API answers with error 500 when more than one does`;
     }
     const [budget] = budgets;
     const { currentHealthy, desiredHealthy } = budgetStatus(world, codec, state, budget!);
     return (
-      `PodDisruptionBudget/${budget!.spec.name} allows no eviction, because it wants ${desiredHealthy} healthy ` +
+      `PodDisruptionBudget/${budget!.spec.title} allows no eviction, because it wants ${desiredHealthy} healthy ` +
       `${desiredHealthy === 1 ? 'pod' : 'pods'} to stay and there ${currentHealthy === 1 ? 'is' : 'are'} ${currentHealthy}`
     );
   }
@@ -250,7 +250,7 @@ export class Explainer {
 
   #whyFewer(state: State, workload: ModelWorkload, missing: number): string[] {
     const { spec, rejection } = workload;
-    const name = `${spec.kind}/${spec.name}`;
+    const name = `${spec.kind}/${spec.title}`;
     if (rejection) return [`The API server rejects the pods of ${name}: ${rejection}.`];
     if (this.#isQuotaUsedUp(state, workload)) {
       return [
@@ -265,7 +265,7 @@ export class Explainer {
   }
 
   #quotaNames({ quotas }: ModelWorkload): string {
-    return listOf(quotas.map(({ spec }) => `ResourceQuota/${spec.name}`));
+    return listOf(quotas.map(({ spec }) => `ResourceQuota/${spec.title}`));
   }
 
   #hasOldPods(state: State, workload: ModelWorkload, target: number): boolean {
@@ -279,7 +279,7 @@ export class Explainer {
   }
 
   #ownerOf(pod: number): string {
-    return this.#stepper.workloadOf(pod).spec.name;
+    return this.#stepper.workloadOf(pod).spec.title;
   }
 
   #eachGroup(state: State, visit: (pod: number, amount: number) => void): void {

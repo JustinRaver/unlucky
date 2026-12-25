@@ -183,24 +183,26 @@ export class Stepper {
    * can get any share, and pods have to come one by one.
    */
   isQuotaContested(state: State, room: number): boolean {
-    let missing = 0;
-    for (const workload of this.world.workloads) {
-      if (workload.quotas.length === 0) continue;
-      const at = this.offset(workload);
-      const { kind } = workload.spec;
-      if (kind === 'Deployment' || kind === 'ReplicaSet') {
-        for (let revision = 0; revision < this.world.revisions; revision++) {
-          const active = this.activeCount(state, kindOf(workload, revision));
-          missing += Math.max(0, state.head[at + Word.Spec + revision]! - active);
-        }
-        continue;
+    const limited = this.world.workloads.filter(({ quotas }) => quotas.length > 0);
+    return limited.reduce((sum, workload) => sum + this.missingPods(state, workload), 0) > room;
+  }
+
+  /** How many pods the controller of the workload still has to create. */
+  missingPods(state: State, workload: ModelWorkload): number {
+    const at = this.offset(workload);
+    const { kind } = workload.spec;
+    if (kind === 'Deployment' || kind === 'ReplicaSet') {
+      let missing = 0;
+      for (let revision = 0; revision < this.world.revisions; revision++) {
+        const active = this.activeCount(state, kindOf(workload, revision));
+        missing += Math.max(0, state.head[at + Word.Spec + revision]! - active);
       }
-      const wanted = kind === 'DaemonSet' ? this.world.nodes.length : state.head[at + Word.Replicas]!;
-      let existing = 0;
-      for (let i = 0; i < state.count; i++) if (this.workloadOf(state.pods[i]!) === workload) existing++;
-      missing += Math.max(0, wanted - existing);
+      return missing;
     }
-    return missing > room;
+    const wanted = kind === 'DaemonSet' ? this.world.nodes.length : state.head[at + Word.Replicas]!;
+    let existing = 0;
+    for (let i = 0; i < state.count; i++) if (this.workloadOf(state.pods[i]!) === workload) existing++;
+    return Math.max(0, wanted - existing);
   }
 
   /** A pod that is overdue on a dead node does not count: pkg/quota/v1/evaluator/core/pods.go QuotaV1Pod */

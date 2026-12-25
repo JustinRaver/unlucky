@@ -4,9 +4,9 @@ import { readyEndpoints } from '../model/goals.ts';
 import { NodeFlag, Phase, type State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
-import type { ModelService, ModelWorkload } from '../model/world.ts';
+import { allowedSize, type ModelService, type ModelWorkload } from '../model/world.ts';
 import { count, Narrator } from '../report/words.ts';
-import type { TraceStep } from '../search/trace.ts';
+import type { Trace, TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import { Driver, observe, podsOn } from './driver.ts';
@@ -35,7 +35,7 @@ const RANDOM_PODS =
 const DELETED_NODE =
   'pods with this nodeName belong to a deleted node, so the controllers create and delete them for ever';
 const QUOTA_RACE =
-  'a quota has no room for all pods at the start, and the controllers let in others than in this story';
+  'a quota has room for only some of the pods that several controllers want, and others got in than in this story';
 
 export interface ReplayStep {
   text: string;
@@ -100,8 +100,26 @@ export class Replay {
       report({ text: narrator.tell(before, step).text, same: isAtRest ? difference === null : null });
       before = step.after;
     }
-    if (difference) return { steps, difference, ending: '', reproduced: false };
-    return { steps, difference, ...(await this.#ending()) };
+    const end = difference ? { ending: '', reproduced: false } : await this.#ending();
+    if (!end.reproduced && this.#hasQuotaRace(trace)) throw new OtherChoice(QUOTA_RACE);
+    return { steps, difference, ...end };
+  }
+
+  /** Whether somewhere on the way several controllers want the last room of a quota at the same time. */
+  #hasQuotaRace({ start, steps }: Trace): boolean {
+    const stepper = this.#stepper;
+    return [start, ...steps.map(({ after }) => after)].some((state) => {
+      const waiting = stepper.world.workloads.filter(
+        (workload) => workload.quotas.length > 0 && stepper.missingPods(state, workload) > 0,
+      );
+      return (
+        waiting.length > 1 &&
+        waiting.some((workload) => {
+          const room = stepper.quotaRoom(state, workload);
+          return room > 0 && stepper.isQuotaContested(state, room);
+        })
+      );
+    });
   }
 
   /** Whether a quota keeps some pods out already at the start. */
@@ -197,8 +215,8 @@ export class Replay {
     for (const set of adopting) await this.#adopt(set);
     await this.#driver.untilQuiet();
     await this.#driver.pause(
-      pausedDeployments(this.#files).filter(({ metadata: { namespace = 'default' } }) =>
-        this.#namespaces.has(namespace),
+      pausedDeployments(this.#files).filter(({ metadata: { namespace = 'default', name } }) =>
+        own.has(`Deployment/${namespace}/${name}`),
       ),
     );
   }
@@ -492,7 +510,7 @@ export class Replay {
   #podsOf({ spec }: ModelWorkload, observed: Observed): KubeObject[] {
     return observed.pods.filter((pod) => {
       const line = lineOfClusterPod(this.#stepper.world, observed, pod) ?? '';
-      const prefix = `pod ${spec.kind}/${spec.name}`;
+      const prefix = `pod ${spec.kind}/${spec.title}`;
       return line.startsWith(prefix) && /^(-\d+)? version /.test(line.slice(prefix.length));
     });
   }
@@ -505,7 +523,7 @@ export class Replay {
     const own = this.#podsOf(workload, observed);
     const ready = own.filter((pod) => isPodReady(pod) && !pod.metadata.deletionTimestamp).length;
     const last = this.#way.trace.steps.at(-1)?.after ?? this.#way.trace.start;
-    const wanted = new Narrator(this.#stepper).wantedReplicas(last, workload);
+    const wanted = allowedSize(workload, new Narrator(this.#stepper).wantedReplicas(last, workload));
     if (ready !== wanted || own.length !== wanted)
       return `${ready} of ${wanted} pods are ready and ${own.length} exist`;
     const { spec } = workload;

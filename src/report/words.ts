@@ -60,7 +60,7 @@ export class Narrator {
   }
 
   workloadName({ spec }: ModelWorkload): string {
-    return `${spec.kind}/${spec.name}`;
+    return `${spec.kind}/${spec.title}`;
   }
 
   /** `db-1` for a pod of a StatefulSet, `a pod of web` for the others; with the version when it matters. */
@@ -68,17 +68,17 @@ export class Narrator {
     const { world, codec } = this.#stepper;
     const kind = world.kinds[codec.kind(pod)]!;
     const { spec } = world.workloads[kind.workload]!;
-    if (spec.kind === 'StatefulSet') return `${spec.name}-${kind.ordinal}`;
-    if (spec.kind === 'Pod') return `pod ${spec.name}`;
+    if (spec.kind === 'StatefulSet') return `${spec.title}-${kind.ordinal}`;
+    if (spec.kind === 'Pod') return `pod ${spec.title}`;
     const target = state.head[codec.offset(world.workloads[kind.workload]!) + Word.Target]!;
     return target === 0 && kind.revision === 0
-      ? `a pod of ${spec.name}`
-      : `a pod of ${spec.name} (version ${kind.revision + 1})`;
+      ? `a pod of ${spec.title}`
+      : `a pod of ${spec.title} (version ${kind.revision + 1})`;
   }
 
   readiness(state: State): Readiness[] {
     return this.#stepper.world.services.map((service) => ({
-      service: service.spec.name,
+      service: service.spec.title,
       ready: readyEndpoints(this.#stepper, state, service),
       wanted: this.#wantedPods(state, service),
     }));
@@ -138,7 +138,7 @@ export class Narrator {
       case Step.DeletePods:
         return `the ReplicaSet deletes ${this.#groupPods(before, victims)}`;
       case Step.CreatePods:
-        return `the ReplicaSet creates ${count(detail, 'pod')}, as far as the quota allows`;
+        return `the ReplicaSet of ${world.workloads[world.kinds[subject]!.workload]!.spec.title} creates ${count(detail, 'pod')}, as far as the quota allows`;
       case Step.SyncStatefulSet:
       case Step.SyncDaemonSet:
         return this.#replacedPods(before, after, world.workloads[subject]!, victims, detail);
@@ -147,7 +147,7 @@ export class Narrator {
       case Step.Preempt:
         return `there is no room for ${pod()}, so the scheduler evicts ${this.#groupPods(before, victims)}${this.#violatedBudgets(before, victims)}`;
       case Step.SyncBudget:
-        return `the disruption controller updates the status of PodDisruptionBudget/${world.budgets[subject]!.spec.name}`;
+        return `the disruption controller updates the status of PodDisruptionBudget/${world.budgets[subject]!.spec.title}`;
       case Step.PodStarted:
         return `${pod()} on ${onNode()} starts, but it is not ready`;
       case Step.PodReady:
@@ -195,7 +195,7 @@ export class Narrator {
       const to = after.head[at + revision]!;
       if (from !== to) changes.push(`version ${revision + 1} from ${from} to ${to}`);
     }
-    if (changes.length === 0) return `the Deployment controller updates its notes on ${workload.spec.name}`;
+    if (changes.length === 0) return `the Deployment controller updates its notes on ${workload.spec.title}`;
     return `the Deployment controller scales ${listOf(changes)} (${this.limits(before, workload)})`;
   }
 
@@ -264,7 +264,7 @@ export class Narrator {
     const names = world.budgets.flatMap((budget) => {
       const hit = victims.filter((pod) => budget.kinds[codec.kind(pod)] === 1).length;
       const allowed = budgetStatus(world, codec, before, budget).disruptionsAllowed;
-      return hit > allowed ? [`PodDisruptionBudget/${budget.spec.name}`] : [];
+      return hit > allowed ? [`PodDisruptionBudget/${budget.spec.title}`] : [];
     });
     return names.length === 0
       ? ''
@@ -300,13 +300,13 @@ export class Narrator {
       case Eviction.NotRunning:
         return 'it does not run yet, so budgets do not count';
       case Eviction.Unhealthy:
-        return `it is not ready, so PodDisruptionBudget/${budgets[0]!.spec.name} lets it go`;
+        return `it is not ready, so PodDisruptionBudget/${budgets[0]!.spec.title} lets it go`;
       default: {
         const { currentHealthy, desiredHealthy } = seen(0);
         const stale = seen(0).disruptionsAllowed === 0;
         return stale
-          ? `the status of PodDisruptionBudget/${budgets[0]!.spec.name} is some milliseconds old and still allows it`
-          : `PodDisruptionBudget/${budgets[0]!.spec.name} asks for ${count(desiredHealthy, 'healthy pod')} and counts ${currentHealthy}${this.#deadPods(state, budgets[0]!)}`;
+          ? `the status of PodDisruptionBudget/${budgets[0]!.spec.title} is some milliseconds old and still allows it`
+          : `PodDisruptionBudget/${budgets[0]!.spec.title} asks for ${count(desiredHealthy, 'healthy pod')} and counts ${currentHealthy}${this.#deadPods(state, budgets[0]!)}`;
       }
     }
   }

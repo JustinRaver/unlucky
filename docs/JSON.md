@@ -24,6 +24,7 @@ meaning; new fields can appear at any time. The types are in
 | ------------------- | ---------------------------------------------------------------------------------------------------- |
 | `kind`              | `outage`, `stuck-drain`, `stuck-rollout`, `stuck-workload` or `cannot-start`                         |
 | `object`            | `kind`, `namespace`, `name`, and the `source` file and `line` where it is defined                    |
+| `title`             | the object as `Kind/name`, or `Kind/namespace/name` when several namespaces have the name            |
 | `ready`, `minReady` | for an outage: ready pods at the end, and the minimum that was asked for                             |
 | `node`              | for a stuck drain: the node                                                                          |
 | `events`            | number of events on the way; the other steps follow by themselves                                    |
@@ -51,17 +52,18 @@ Kinds of steps that are events: `rollout`, `bad-rollout`, `drain`, `node-failure
 
 ## A fix
 
-| Field         | Meaning                                                                                                    |
-| ------------- | ---------------------------------------------------------------------------------------------------------- |
-| `workloads[]` | the workloads that the fix is for                                                                          |
-| `changes[]`   | what changes, in words; `null` when no combination of changes holds                                        |
-| `patch`       | strategic merge patches in YAML, one document for each object; empty when a patch would do harm on its way |
-| `steps[]`     | what to do by hand, in this order, for changes that are no patch                                           |
-| `rollouts[]`  | workloads that the fix makes roll out; the search covered these rollouts, too                              |
-| `onlyLikely`  | with the fix there are still ways, but only unlikely ones                                                  |
-| `complete`    | `false` when the limit ended the search for a fix                                                          |
-| `tried`       | how many cheaper combinations were searched and failed                                                     |
-| `states`      | size of the search that found no way with the fix                                                          |
+| Field         | Meaning                                                                                                        |
+| ------------- | -------------------------------------------------------------------------------------------------------------- |
+| `workloads[]` | the workloads that the fix is for                                                                              |
+| `needs[]`     | other workloads that can still break these until they are fixed, too, for example with a drain that never ends |
+| `changes[]`   | what changes, in words; `null` when no combination of changes holds                                            |
+| `patch`       | strategic merge patches in YAML, one document for each object; empty when a patch would do harm on its way     |
+| `steps[]`     | what to do by hand, in this order, for changes that are no patch                                               |
+| `rollouts[]`  | workloads that the fix makes roll out; the search covered these rollouts, too                                  |
+| `onlyLikely`  | with the fix there are still ways, but only unlikely ones                                                      |
+| `complete`    | `false` when the limit ended the search for a fix                                                              |
+| `tried`       | how many cheaper combinations were searched and failed                                                         |
+| `states`      | size of the search that found no way with the fix                                                              |
 
 ## Bounds
 

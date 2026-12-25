@@ -1,7 +1,8 @@
 import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
 import { splitGroups } from '../model/groups.ts';
 import type { ModelOptions } from '../model/options.ts';
-import { Phase, type State, Word } from '../model/state.ts';
+import { firstWaiting } from '../model/initial.ts';
+import type { State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { compileWorld } from '../model/world.ts';
 import type { Allowance } from './allowance.ts';
@@ -190,7 +191,7 @@ export class Runner {
     const { search, result } = this.#search(group, likelyOnly, allowance);
     if (result.cannotStart) {
       const { stepper, state } = result.cannotStart;
-      const workload = waitingWorkload(stepper, state);
+      const workload = stepper.world.workloads[firstWaiting(stepper, state)]!.spec;
       this.#outcome.blocked.push({ workload, stepper, state });
       return without(group, workload);
     }
@@ -252,24 +253,5 @@ function needsClosedNode(group: Manifests, nodes: NodeSpec[], options: ModelOpti
 }
 
 export function namesOf({ workloads }: Manifests): string[] {
-  return workloads.map(({ kind, name }) => `${kind}/${name}`);
-}
-
-/** The first workload with a pod that has no node, or with a pod that a quota refused. */
-function waitingWorkload(stepper: Stepper, state: State): Workload {
-  const { world, codec } = stepper;
-  const waiting = world.workloads.find((workload) => {
-    let placed = 0;
-    let unplaced = 0;
-    for (let i = 0; i < state.count; i++) {
-      const pod = state.pods[i]!;
-      if (stepper.workloadOf(pod) !== workload) continue;
-      if (codec.phase(pod) === Phase.Unscheduled) unplaced++;
-      else placed++;
-    }
-    const wanted =
-      workload.spec.kind === 'DaemonSet' ? 0 : state.head[codec.offset(workload) + Word.Replicas]!;
-    return unplaced > 0 || placed < wanted;
-  });
-  return waiting!.spec;
+  return workloads.map(({ kind, title }) => `${kind}/${title}`);
 }

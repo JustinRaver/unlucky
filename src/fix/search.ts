@@ -1,16 +1,20 @@
 import { Allowance } from '../check/allowance.ts';
 import { completeOptions, type PartialOptions, type SearchOptions } from '../check/options.ts';
 import { namesOf, Runner } from '../check/run.ts';
+import type { Way } from '../check/ways.ts';
 import { chooseScope, without } from '../check/scope.ts';
 import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
 import type { EventKind } from '../model/options.ts';
-import { splitGroups } from '../model/groups.ts';
+import { restrict, splitGroups } from '../model/groups.ts';
+import { compileWorld } from '../model/world.ts';
 import { listCandidates, type Candidate } from './candidates.ts';
 import { renderPatch } from './patch.ts';
 
 export interface Fix {
   /** Workloads of the group that the fix is for. */
   workloads: string[];
+  /** Other workloads of the report that can still break these until they are fixed, too, such as by a stuck drain. */
+  needs: string[];
   /** `null` when no combination holds. */
   changes: string[] | null;
   /** Strategic merge patches in YAML; empty when all changes need steps by hand. */
@@ -49,6 +53,24 @@ export function findFixes(
 
 type Verdict = 'holds' | 'only-likely' | 'broken' | 'unknown';
 
+/** What a search said, and about which manifests. */
+interface Judgement {
+  verdict: Verdict;
+  states: number;
+  manifests: Manifests;
+}
+
+interface Choice {
+  fix: Fix;
+  /** Workloads of the group. */
+  ids: ReadonlySet<string>;
+  changes: Candidate[];
+  /** All startable workloads, with the changes and those of the fixes before. */
+  changed: Manifests;
+  /** `null` without a fix. */
+  judgement: Judgement | null;
+}
+
 class FixFinder {
   readonly #nodes: NodeSpec[];
   readonly #options: SearchOptions;
@@ -64,83 +86,260 @@ class FixFinder {
     const first = new Runner(this.#nodes, this.#options, this.#allowance).run(manifests);
     // No small change makes room for a workload that cannot start.
     const startable = first.blocked.reduce((rest, { workload }) => without(rest, workload), manifests);
-    const isBroken = (group: Manifests) =>
-      first.found.some(
-        ({ search, ways, blockedDrain }) =>
-          !blockedDrain && ways.length > 0 && search.names.some((name) => namesOf(group).includes(name)),
-      );
-    const broken = splitGroups(startable, this.#nodes, this.#options.model).filter(isBroken);
-    const deadlocks = first.found.flatMap(({ deadlock }) =>
-      deadlock && !isBroken(deadlock) ? [deadlock] : [],
+    const broken = new Set(
+      first.found.flatMap(({ search, ways, blockedDrain }) =>
+        !blockedDrain && ways.length > 0 ? search.workloads : [],
+      ),
     );
-    return [...broken, ...deadlocks].map((group) => this.#fixGroup(group, manifests));
+    const isBroken = (group: Manifests) => group.workloads.some((workload) => broken.has(workload));
+    const groups = [
+      ...splitGroups(startable, this.#nodes, this.#options.model).filter(isBroken),
+      ...first.found.flatMap(({ deadlock }) => (deadlock && !isBroken(deadlock) ? [deadlock] : [])),
+    ].map(idsOf);
+    return this.#fixAll(groups, startable);
   }
 
-  #fixGroup(group: Manifests, all: Manifests): Fix {
+  /**
+   * One group after the other, each with the fixes of the ones before it, so that all fixes together hold. A change
+   * can bring groups together, because more pods can compete for room. When such a group has no fix yet, the first
+   * attempt leaves it open and checks at the end; the second one takes no change that needs this.
+   */
+  #fixAll(groups: ReadonlySet<string>[], startable: Manifests): Fix[] {
+    const hopeless = new Set<ReadonlySet<string>>();
+    for (let mayLeaveOpen = true; ; mayLeaveOpen = false) {
+      let current = startable;
+      const choices: Choice[] = [];
+      for (const [index, ids] of groups.entries()) {
+        const known = choices.find((other) => other.judgement && [...ids].some((id) => other.ids.has(id)));
+        // Two circles of drains can have a workload in common, so that one fix is enough for both.
+        if (known && isGood(this.#judge(this.#select(current, ids)).verdict)) {
+          known.ids = new Set([...known.ids, ...ids]);
+          known.fix.workloads = namesOf(this.#select(current, known.ids));
+          continue;
+        }
+        const later = new Set(mayLeaveOpen ? groups.slice(index + 1).flatMap((other) => [...other]) : []);
+        const choice = this.#fixGroup(ids, current, later, hopeless.has(ids));
+        current = choice.changed;
+        choices.push(choice);
+      }
+      const failed = choices.filter((choice) => !this.#holdsAtTheEnd(choice, startable, current));
+      if (failed.length === 0) {
+        for (const choice of choices) choice.fix.needs = this.#needsOf(choice, startable, groups);
+        return choices.map(({ fix }) => fix);
+      }
+      if (!this.#hasAllowance()) {
+        return choices.map((choice) =>
+          failed.includes(choice)
+            ? { ...noFix(choice.fix.workloads, choice.fix.tried), complete: false }
+            : choice.fix,
+        );
+      }
+      if (!mayLeaveOpen) for (const { ids } of failed) hopeless.add(ids);
+    }
+  }
+
+  /** Later fixes can have changed what the search has to look at. */
+  #holdsAtTheEnd({ fix, ids, judgement }: Choice, startable: Manifests, current: Manifests): boolean {
+    if (!judgement) return true;
+    const final = this.#around(ids, current);
+    if (isSameInput(final, judgement.manifests)) return true;
+    const { verdict, states } = this.#judgeWithRollout(startable, final);
+    fix.states = states;
+    fix.onlyLikely ||= verdict === 'only-likely';
+    return isGood(verdict);
+  }
+
+  /** Tries the fix without the others, because a reader may apply only this one. */
+  #needsOf(
+    { ids, changes, judgement }: Choice,
+    startable: Manifests,
+    groups: ReadonlySet<string>[],
+  ): string[] {
+    if (!judgement) return [];
+    const changed = applyAll(changes, startable);
+    const around = idsOf(this.#around(ids, changed));
+    const others = groups.filter((group) => ![...group].some((id) => ids.has(id)));
+    const isHarmful = (group: ReadonlySet<string>) =>
+      this.#canBreak(ids, this.#select(changed, new Set([...around, ...group])));
+    const harmful = others.filter(isHarmful);
+    // Some ways need two drains that never end.
+    if (harmful.length === 0 && this.#options.model.parallelDrains > 1 && others.length > 1) {
+      const all = new Set(others.flatMap((group) => [...group]));
+      if (isHarmful(all)) harmful.push(all);
+    }
+    return harmful.flatMap((group) => namesOf(this.#select(startable, group)));
+  }
+
+  #canBreak(ids: ReadonlySet<string>, manifests: Manifests): boolean {
+    const own = this.#select(manifests, ids);
+    const { found, blocked, unfinished } = new Runner(this.#nodes, this.#options, this.#allowance).run(
+      manifests,
+    );
+    const isOwn = ({ property, stepper: { world } }: Way) =>
+      property.kind === 'outage'
+        ? own.services.includes(world.services[property.service]!.spec)
+        : property.kind === 'stuck-workload' &&
+          own.workloads.includes(world.workloads[property.workload]!.spec);
+    return (
+      unfinished.length > 0 ||
+      blocked.some(({ workload }) => own.workloads.includes(workload)) ||
+      found.some(({ ways, unlikely }) => !unlikely && ways.some(isOwn))
+    );
+  }
+
+  /** `later` are workloads with a fix still to come. */
+  #fixGroup(
+    ids: ReadonlySet<string>,
+    current: Manifests,
+    later: ReadonlySet<string>,
+    isHopeless: boolean,
+  ): Choice {
+    const group = this.#select(current, ids);
     const workloads = namesOf(group);
     let tried = 0;
-    let fallback: Fix | null = null;
-    for (const changes of combinations(listCandidates(group, all))) {
-      if (!this.#allowance.hasTime() || this.#allowance.states === 0) {
-        return fallback ?? { ...noFix(workloads, tried), complete: false };
-      }
-      const changed = changes.reduce((current, { apply }) => apply(current), group);
-      const { verdict, states } = this.#judge(changed);
-      const rollouts = changed.workloads.filter(
-        ({ template }, index) => template !== group.workloads[index]!.template,
-      );
-      if (
-        (verdict === 'holds' || (verdict === 'only-likely' && !fallback)) &&
-        this.#mayApply(group, changed, rollouts)
-      ) {
-        const fix: Fix = {
-          workloads,
-          changes: changes.map(({ title }) => title),
-          patch: renderPatch(
-            changes.flatMap((change) => change.patch(changed)),
-            ({ kind, metadata: { name } }) =>
-              kind === 'PodDisruptionBudget' && !group.budgets.some((budget) => budget.name === name),
-          ),
-          steps: changes.flatMap((change) => change.steps ?? []),
-          rollouts: rollouts.map(({ kind, name }) => `${kind}/${name}`),
-          onlyLikely: verdict === 'only-likely',
-          tried,
-          states,
-          complete: true,
+    const nothing = (complete: boolean): Choice => ({
+      fix: { ...noFix(workloads, tried), complete },
+      ids,
+      changes: [],
+      changed: current,
+      judgement: null,
+    });
+    if (isHopeless) return nothing(true);
+    let fallback: Choice | null = null;
+    for (const changes of combinations(listCandidates(group, current))) {
+      if (!this.#hasAllowance()) return fallback ?? nothing(false);
+      const changed = applyAll(changes, current);
+      const judgement = this.#judgeChange(current, changed, ids, later);
+      const isLikelyOnly = judgement.verdict === 'only-likely';
+      if (judgement.verdict === 'holds' || (isLikelyOnly && !fallback)) {
+        const choice = {
+          fix: {
+            workloads,
+            needs: [],
+            changes: changes.map(({ title }) => title),
+            patch: renderPatch(
+              changes.flatMap((change) => change.patch(changed)),
+              ({ kind, metadata: { name, namespace = 'default' } }) =>
+                kind === 'PodDisruptionBudget' &&
+                !current.budgets.some((budget) => budget.name === name && budget.namespace === namespace),
+            ),
+            steps: changes.flatMap((change) => change.steps ?? []),
+            rollouts: namesOf({ ...changed, workloads: restarted(current, changed) }),
+            onlyLikely: isLikelyOnly,
+            tried,
+            states: judgement.states,
+            complete: true,
+          },
+          ids,
+          changes,
+          changed,
+          judgement,
         };
-        if (verdict === 'holds') return fix;
-        fallback = fix;
+        if (!isLikelyOnly) return choice;
+        fallback = choice;
       }
       tried++;
     }
-    return fallback ?? noFix(workloads, tried);
+    return fallback ?? nothing(true);
   }
 
-  /** A new pod template starts a rollout, in which the old pods still follow the old rules. */
-  #mayApply(old: Manifests, changed: Manifests, rollouts: Workload[]): boolean {
-    if (rollouts.length === 0) return true;
-    const workloads = changed.workloads.map((workload, index) =>
-      rollouts.includes(workload) ? { ...workload, oldTemplate: old.workloads[index]!.template } : workload,
+  /** First the group alone, which is cheap and decides most cases, then with all workloads that it meets. */
+  #judgeChange(
+    current: Manifests,
+    changed: Manifests,
+    ids: ReadonlySet<string>,
+    later: ReadonlySet<string>,
+  ): Judgement {
+    const alone = this.#judgeWithRollout(current, this.#select(changed, ids));
+    if (!isGood(alone.verdict)) return alone;
+    const around = this.#around(ids, changed);
+    const met = [...idsOf(around)];
+    if (met.length === ids.size || met.some((id) => later.has(id))) return alone;
+    const together = this.#judgeWithRollout(current, around);
+    return together.verdict === 'holds' ? { ...together, verdict: alone.verdict } : together;
+  }
+
+  /** The workloads together with all that can influence them. */
+  #around(ids: ReadonlySet<string>, manifests: Manifests): Manifests {
+    const groups = splitGroups(manifests, this.#nodes, this.#options.model).map(idsOf);
+    const members = groups.filter((group) => [...group].some((id) => ids.has(id)));
+    return this.#select(manifests, new Set(members.flatMap((group) => [...group])));
+  }
+
+  #select(manifests: Manifests, ids: ReadonlySet<string>): Manifests {
+    const members = new Set(manifests.workloads.filter((workload) => ids.has(idOf(workload))));
+    return restrict(manifests, compileWorld(manifests, this.#nodes, this.#options.model), members);
+  }
+
+  /**
+   * `changed` can be a part of `old`.
+   * A new pod template starts a rollout, in which the old pods still follow the old rules.
+   */
+  #judgeWithRollout(old: Manifests, changed: Manifests): Judgement {
+    const judgement = this.#judge(changed);
+    const rollouts = restarted(old, changed);
+    if (rollouts.length === 0 || !isGood(judgement.verdict)) return judgement;
+    const oldTemplates = new Map(old.workloads.map((workload) => [idOf(workload), workload.template]));
+    const workloads = changed.workloads.map((workload) =>
+      rollouts.includes(workload)
+        ? { ...workload, oldTemplate: oldTemplates.get(idOf(workload))! }
+        : workload,
     );
     const model = { ...this.#options.model, events: ROLLOUT, budget: rollouts.length };
     const { verdict } = this.#judge({ ...changed, workloads }, { ...this.#options, model });
-    return verdict === 'holds' || verdict === 'only-likely';
+    return isGood(verdict) ? judgement : { ...judgement, verdict };
   }
 
-  #judge(manifests: Manifests, options = this.#options): { verdict: Verdict; states: number } {
+  #hasAllowance(): boolean {
+    return this.#allowance.hasTime() && this.#allowance.states > 0;
+  }
+
+  #judge(manifests: Manifests, options = this.#options): Judgement {
     const runner = new Runner(this.#nodes, options, this.#allowance, { stopAtFirst: true });
     const { found, blocked, unfinished, states } = runner.run(manifests);
     if (blocked.length > 0 || found.some(({ ways, unlikely }) => ways.length > 0 && !unlikely)) {
-      return { verdict: 'broken', states };
+      return { verdict: 'broken', states, manifests };
     }
-    if (found.some(({ ways }) => ways.length > 0)) return { verdict: 'only-likely', states };
-    return { verdict: unfinished.length > 0 ? 'unknown' : 'holds', states };
+    if (found.some(({ ways }) => ways.length > 0)) return { verdict: 'only-likely', states, manifests };
+    return { verdict: unfinished.length > 0 ? 'unknown' : 'holds', states, manifests };
   }
+}
+
+function applyAll(changes: Candidate[], manifests: Manifests): Manifests {
+  return changes.reduce((changed, { apply }) => apply(changed), manifests);
+}
+
+function idOf({ kind, namespace, name }: Workload): string {
+  return `${kind}/${namespace}/${name}`;
+}
+
+function idsOf({ workloads }: Manifests): ReadonlySet<string> {
+  return new Set(workloads.map(idOf));
+}
+
+function isGood(verdict: Verdict): boolean {
+  return verdict === 'holds' || verdict === 'only-likely';
+}
+
+/** Workloads whose pods a change replaces. */
+function restarted(old: Manifests, changed: Manifests): Workload[] {
+  const templates = new Map(old.workloads.map((workload) => [idOf(workload), workload.template]));
+  return changed.workloads.filter((workload) => workload.template !== templates.get(idOf(workload)));
+}
+
+/** Objects that no change touched are the same objects in memory. */
+function isSameInput(a: Manifests, b: Manifests): boolean {
+  const lists = ['workloads', 'services', 'budgets', 'autoscalers', 'quotas'] as const;
+  return lists.every(
+    (list) =>
+      a[list].length === b[list].length && a[list].every((object, index) => object === b[list][index]),
+  );
 }
 
 function noFix(workloads: string[], tried: number): Fix {
   return {
     workloads,
+    needs: [],
     changes: null,
     patch: '',
     steps: [],

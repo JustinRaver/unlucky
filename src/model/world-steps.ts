@@ -1,3 +1,4 @@
+import { allowedSize } from './world.ts';
 import { Eviction, judgeEviction } from './disruption.ts';
 import { NodeFlag, Phase, type State, Word } from './state.ts';
 import type { Stepper } from './stepper.ts';
@@ -11,18 +12,13 @@ export function worldSteps(stepper: Stepper): void {
   autoscalerSteps(stepper);
 }
 
-/**
- * Without any metric the autoscaler still keeps the size between its limits, but it leaves a workload with 0
- * replicas alone: pkg/controller/podautoscaler/horizontal.go reconcileAutoscaler.
- */
 function autoscalerSteps(stepper: Stepper): void {
   for (const workload of stepper.world.workloads) {
     if (!workload.autoscaler) continue;
     const at = stepper.offset(workload) + Word.Replicas;
     const now = stepper.current.head[at]!;
-    const { minReplicas, maxReplicas } = workload.autoscaler;
-    const allowed = Math.min(maxReplicas, Math.max(minReplicas, now));
-    if (now === 0 || now === allowed) continue;
+    const allowed = allowedSize(workload, now);
+    if (now === allowed) continue;
     stepper.begin().head[at] = allowed;
     stepper.commit(Step.AutoscalerRestores, workload.index, allowed);
   }

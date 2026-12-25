@@ -77,7 +77,8 @@ with unlimited room.
 input, 3 when the search stopped at its limit, and 4 when a replay went another way than the model.
 
 "Smallest change" means the smallest among a fixed set of changes that unlucky knows, at most 3 at once: more
-replicas, other rollout limits, another budget, spread and affinity rules, limits of an autoscaler and the like.
+replicas, other rollout limits, another budget, spread and affinity rules, limits of an autoscaler and the like. Each
+fix is searched together with all workloads that it meets, and with the fixes before it, so all of them together hold.
 
 ## GitHub Actions
 
@@ -152,6 +153,9 @@ compares every settled state. @@CONF@@ See
 
 **Do the shortcuts of the search lose something?** `node bench/shortcuts.ts` compares them with one search of
 everything. @@SHORTCUTS@@
+
+**Do the fixes hold?** `node bench/patches.ts` writes the printed patches into random manifests, one by one and all
+together, and searches again. @@PATCHES@@
 
 **Do linters find the same?** `node bench/linters/run.mjs` gives the broken and the repaired version of the 16
 [scenarios](scenarios) to two linters. With their default checks,

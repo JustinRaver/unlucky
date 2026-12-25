@@ -37,9 +37,9 @@ export function listCandidates(manifests: Manifests, all: Manifests): Candidate[
 }
 
 function forWorkload(manifests: Manifests, workload: Workload, all: Manifests): Candidate[] {
-  const { kind, name } = workload;
+  const { kind, name, title: ownTitle } = workload;
   if (kind === 'Pod' || kind === 'DaemonSet') return [];
-  const id = `${kind}/${name}`;
+  const id = `${kind}/${ownTitle}`;
   const change = (
     title: string,
     cost: number,
@@ -126,7 +126,7 @@ function forWorkload(manifests: Manifests, workload: Workload, all: Manifests): 
       const minReplicas = autoscaler.minReplicas + more;
       if (minReplicas > autoscaler.maxReplicas) continue;
       found.push({
-        title: `HorizontalPodAutoscaler/${autoscaler.name}: minReplicas: ${minReplicas}`,
+        title: `HorizontalPodAutoscaler/${autoscaler.title}: minReplicas: ${minReplicas}`,
         cost: 1 + more,
         touches: `${id} size`,
         apply: (all) => ({
@@ -253,7 +253,7 @@ function spreadPatch({ template: { spread } }: Workload): object {
 }
 
 function newBudget(workload: Workload, { budgets }: Manifests): Candidate {
-  const { namespace, source, line } = workload;
+  const { namespace, source, line, title } = workload;
   // A patch with the name of a budget for other pods would take the budget away from them.
   let name = workload.name;
   while (budgets.some((other) => other.namespace === namespace && other.name === name)) name += '-pods';
@@ -261,6 +261,7 @@ function newBudget(workload: Workload, { budgets }: Manifests): Candidate {
   const budget: DisruptionBudget = {
     namespace,
     name,
+    title: title === workload.name ? name : `${namespace}/${name}`,
     source,
     line,
     selector: selectorFromLabels(labels),
@@ -269,9 +270,9 @@ function newBudget(workload: Workload, { budgets }: Manifests): Candidate {
     alwaysAllowUnhealthy: true,
   };
   return {
-    title: `a new PodDisruptionBudget for ${workload.name} with maxUnavailable: 1`,
+    title: `a new PodDisruptionBudget for ${title} with maxUnavailable: 1`,
     cost: 1,
-    touches: `budget of ${workload.kind}/${workload.name}`,
+    touches: `budget of ${workload.kind}/${title}`,
     apply: (all) => ({ ...all, budgets: [...all.budgets, budget] }),
     patch: () => [
       {
@@ -289,8 +290,7 @@ function newBudget(workload: Workload, { budgets }: Manifests): Candidate {
 }
 
 function forBudget(manifests: Manifests, budget: DisruptionBudget): Candidate[] {
-  const { name } = budget;
-  const id = `PodDisruptionBudget/${name}`;
+  const id = `PodDisruptionBudget/${budget.title}`;
   const change = (title: string, what: string, edit: Change<DisruptionBudget>, spec: object): Candidate => ({
     title: `${id}: ${title}`,
     cost: 1,

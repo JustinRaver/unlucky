@@ -35,7 +35,7 @@ export function chooseScope(input: Manifests, nodes: NodeSpec[], options: ModelO
     });
   }
   for (const workload of manifests.workloads) {
-    const { kind, namespace, name, source, line } = workload;
+    const { kind, namespace, name, title, source, line } = workload;
     if (served.has(workload) || !isActive(workload) || kind === 'DaemonSet' || kind === 'Pod') continue;
     const mayBeOff = manifests.autoscalers.find(
       (autoscaler) =>
@@ -49,7 +49,7 @@ export function chooseScope(input: Manifests, nodes: NodeSpec[], options: ModelO
       notes.push({ object: `${kind}/${name}`, namespace, path: 'spec.replicas', reason, source });
       continue;
     }
-    services.push({ namespace, name, source, line, selector: {}, standsFor: kind });
+    services.push({ namespace, name, title, source, line, selector: {}, standsFor: kind });
   }
   for (const { namespace, name, source, selector } of manifests.budgets) {
     const isUsed = manifests.workloads.some(
@@ -105,7 +105,7 @@ function isActive({ kind, replicas }: Workload): boolean {
 function rejectUnknownMinimums(services: Service[], { minReady }: ModelOptions): void {
   for (const key of minReady.keys()) {
     if (services.some(({ namespace, name }) => key === name || key === `${namespace}/${name}`)) continue;
-    const known = services.map(({ name }) => name);
+    const known = services.map(({ title }) => title);
     const names =
       known.length === 0
         ? 'nothing here has pods'

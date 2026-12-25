@@ -27,7 +27,7 @@ controllers allow.
 
 The default budget is 2 events, of which 1 may be a failure. The rest follows by itself and is free: a pod gets
 ready, a controller acts, a node is marked as unreachable, a failed or drained node comes back, an autoscaler
-raises a size again.
+raises a size again. A machine that comes back first completes the deletions that waited for it, and then takes pods.
 
 A drain waits only for the pods that were on the node when it began, as `kubectl drain` does. A pod that tolerates
 the cordon and lands there later does not count.
@@ -169,7 +169,8 @@ It cannot force the order of two controllers that act at the same moment, a budg
 or a tie between victims of a preemption, which the scheduler breaks by start time. In three more cases it says that it
 cannot repeat the story, and does not count that as a difference:
 
-- a quota has no room for all pods at the start, and the controllers let in others than in the story;
+- a quota has room for only some of the pods that several controllers want at the same moment, and others got in than
+  in the story;
 - a rollout of a DaemonSet takes its pods in random order, and it took others than in the story;
 - a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 

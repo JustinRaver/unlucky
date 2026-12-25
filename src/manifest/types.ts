@@ -78,6 +78,8 @@ export interface Workload {
   kind: WorkloadKind;
   namespace: string;
   name: string;
+  /** See {@link Named}. */
+  title: string;
   source: string;
   line: number;
   replicas: number;
@@ -100,6 +102,8 @@ export interface Workload {
 interface Named {
   namespace: string;
   name: string;
+  /** The name for reports: with the namespace when another namespace has the same name. */
+  title: string;
   source: string;
   line: number;
 }

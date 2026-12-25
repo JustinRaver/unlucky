@@ -39,8 +39,7 @@ export function renderText(report: Report, options: TextOptions): string {
 
 /** One sentence that stands for the finding, without its reasons. */
 export function headline(finding: Finding): string {
-  const { object, ready, minReady, events, node } = finding;
-  const name = `${object.kind}/${object.name}`;
+  const { title: name, ready, minReady, events, node } = finding;
   const takes = events === 0 ? 'It needs no event for this.' : `It takes ${count(events, 'ordinary event')}.`;
   switch (finding.kind) {
     case 'outage':
@@ -169,11 +168,11 @@ class TextReport {
 
   #onePods(findings: Finding[]): string {
     const hits = describeHits(this.#report.bounds.events);
-    const names = findings.map(({ object }) => object.name);
+    const names = findings.map(({ title }) => nameIn(title));
     const title = `One pod only, so one ${hits} takes it down: ${names.join(', ')}`;
     const lines = wrap(title, this.#width, `${this.#paint.bad('✗')} `).map(this.#paint.bold);
     const [example] = findings;
-    lines.push(...wrap(`For example ${example!.object.name}:`, this.#width, '  '));
+    lines.push(...wrap(`For example ${nameIn(example!.title)}:`, this.#width, '  '));
     lines.push('', ...this.#trace(example!.trace));
     if (findings.length > 1) lines.push('', this.#dim('--all prints each of them.', '  '));
     return lines.join('\n');
@@ -223,7 +222,7 @@ class TextReport {
     return ` [${texts.join(', ')}]`;
   }
 
-  #fix({ workloads, changes, patch, steps, rollouts, onlyLikely, complete, states }: Fix): string {
+  #fix({ workloads, needs, changes, patch, steps, rollouts, onlyLikely, complete, states }: Fix): string {
     const names = listOf(workloads);
     if (changes === null) {
       const text = complete
@@ -238,7 +237,11 @@ class TextReport {
       : `With it the same search finds no way (${count(states, 'state')})`;
     const rollout =
       rollouts.length > 0 ? `. It starts a rollout of ${listOf(rollouts)}, which was searched, too` : '';
-    lines.push(this.#dim(`${holds}${rollout}.`, '  '));
+    const condition =
+      needs.length > 0
+        ? `, once ${shorten(needs, this.#options.all)} ${needs.length === 1 ? 'is' : 'are'} fixed, too`
+        : '';
+    lines.push(this.#dim(`${holds}${condition}${rollout}.`, '  '));
     if (steps.length > 0) {
       lines.push('', '  By hand, in this order:');
       steps.forEach((step, index) => lines.push(...wrap(step, this.#width, `    ${index + 1}. `)));
@@ -327,6 +330,11 @@ function describeHits(events: string[]): string {
   };
   const hits = Object.entries(words).flatMap(([event, word]) => (events.includes(event) ? [word] : []));
   return listOf(hits.slice(0, 2), 'or') || 'event';
+}
+
+/** A title without its kind. */
+function nameIn(title: string): string {
+  return title.slice(title.indexOf('/') + 1);
 }
 
 function placeOf({ object: { source, line, namespace } }: Finding): string {

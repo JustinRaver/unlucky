@@ -1,6 +1,6 @@
 import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
 import type { ModelOptions } from './options.ts';
-import { compileWorld } from './world.ts';
+import { compileWorld, type World } from './world.ts';
 
 /**
  * Splits the workloads into groups that cannot influence each other, so that each group gets a search of its
@@ -36,15 +36,18 @@ export function splitGroups(
     const root = find(index);
     groups.set(root, (groups.get(root) ?? new Set()).add(workload));
   });
-  return [...groups.values()].map((members) => {
-    const touches = (mask: Uint8Array) =>
-      owners(mask).some((workload) => members.has(manifests.workloads[workload]!));
-    return {
-      ...manifests,
-      workloads: manifests.workloads.filter((workload) => members.has(workload)),
-      services: manifests.services.filter((_, index) => touches(world.services[index]!.kinds)),
-      budgets: manifests.budgets.filter((_, index) => touches(world.budgets[index]!.kinds)),
-      quotas: manifests.quotas.filter((_, index) => touches(world.quotas[index]!.kinds)),
-    };
-  });
+  return [...groups.values()].map((members) => restrict(manifests, world, members));
+}
+
+/** Some of the workloads with the services, budgets and quotas that select their pods. */
+export function restrict(manifests: Manifests, world: World, members: ReadonlySet<Workload>): Manifests {
+  const touches = (mask: Uint8Array) =>
+    world.kinds.some(({ workload }, kind) => mask[kind] === 1 && members.has(manifests.workloads[workload]!));
+  return {
+    ...manifests,
+    workloads: manifests.workloads.filter((workload) => members.has(workload)),
+    services: manifests.services.filter((_, index) => touches(world.services[index]!.kinds)),
+    budgets: manifests.budgets.filter((_, index) => touches(world.budgets[index]!.kinds)),
+    quotas: manifests.quotas.filter((_, index) => touches(world.quotas[index]!.kinds)),
+  };
 }

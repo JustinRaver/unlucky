@@ -329,7 +329,7 @@ function resolvePriority(
         : { value: builtIn, preemptionPolicy: 'PreemptLowerPriority' };
     if (!found && priority === null) {
       throw new InputError(
-        `${spec.kind}/${spec.name}: there is no PriorityClass "${priorityClassName}"; add it to the manifests`,
+        `${spec.kind}/${spec.title}: there is no PriorityClass "${priorityClassName}"; add it to the manifests`,
       );
     }
   }
@@ -378,7 +378,7 @@ function missingRequest({ quotas, spec }: ModelWorkload): string | null {
     for (const name of ['cpu', 'memory']) {
       const container = spec.template.containers.find((own) => misses(own, name));
       if (!(name in quota.spec.hard) || !container) continue;
-      return `ResourceQuota/${quota.spec.name} limits ${name}, but the container ${container.name} does not request any`;
+      return `ResourceQuota/${quota.spec.title} limits ${name}, but the container ${container.name} does not request any`;
     }
   }
   return null;
@@ -395,4 +395,13 @@ function zoneIndexes(nodes: NodeSpec[], pools: Pool[]): Int16Array {
     if (!zones.has(key)) zones.set(key, zones.size);
     return zones.get(key)!;
   });
+}
+
+/**
+ * Without any metric the autoscaler still keeps the size between its limits, but it leaves a workload with 0
+ * replicas alone: pkg/controller/podautoscaler/horizontal.go reconcileAutoscaler.
+ */
+export function allowedSize({ autoscaler }: ModelWorkload, replicas: number): number {
+  if (!autoscaler || replicas === 0) return replicas;
+  return Math.min(autoscaler.maxReplicas, Math.max(autoscaler.minReplicas, replicas));
 }

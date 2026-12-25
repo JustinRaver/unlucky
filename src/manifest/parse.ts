@@ -54,7 +54,20 @@ export function parseManifests(files: SourceFile[]): Manifests {
   }
   applyLimitRanges(manifests, limits);
   rejectDuplicates(manifests);
+  nameNamespaces(manifests);
   return manifests;
+}
+
+/** Writes the namespace into the title of every object whose name exists in several namespaces. */
+function nameNamespaces({ workloads, services, budgets, autoscalers, quotas }: Manifests): void {
+  const objects = [...workloads, ...services, ...budgets, ...autoscalers, ...quotas];
+  const namespaces = new Map<string, Set<string>>();
+  for (const { name, namespace } of objects) {
+    namespaces.set(name, (namespaces.get(name) ?? new Set()).add(namespace));
+  }
+  for (const object of objects) {
+    if (namespaces.get(object.name)!.size > 1) object.title = `${object.namespace}/${object.name}`;
+  }
 }
 
 /** In YAML at the start of a line, in JSON anywhere. */
@@ -133,7 +146,7 @@ function addObject(manifests: Manifests, limits: LimitRule[], { json, source, li
   }
 
   const spec = asRecord(json.spec, `${label} spec`);
-  const base = { namespace, name, source, line };
+  const base = { namespace, name, title: name, source, line };
   const at = `${label} spec`;
   switch (kind) {
     case 'Service': {
@@ -249,7 +262,7 @@ function parseQuota(
 
 function parseWorkload(
   kind: WorkloadKind,
-  base: { namespace: string; name: string; source: string; line: number },
+  base: { namespace: string; name: string; title: string; source: string; line: number },
   metadata: JsonRecord,
   spec: JsonRecord,
   at: string,
