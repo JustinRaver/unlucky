@@ -1,6 +1,7 @@
 import { Allowance } from '../check/allowance.ts';
 import { completeOptions, type PartialOptions } from '../check/options.ts';
 import { Runner } from '../check/run.ts';
+import { noteOldStatuses } from '../check/old-status.ts';
 import { chooseScope } from '../check/scope.ts';
 import type { Way } from '../check/ways.ts';
 import { defaultNodes } from '../manifest/cluster.ts';
@@ -70,7 +71,7 @@ export function check(
       groups: outcome.groups,
     },
     unfinished: outcome.unfinished,
-    notes: scope.notes,
+    notes: [...scope.notes, ...noteOldStatuses(scope.manifests, nodes, options.model)],
     skippedKinds: [...manifests.skippedKinds].map(([kind, count]) => ({ kind, count })),
     skippedFiles: manifests.skippedFiles,
     covered: '',

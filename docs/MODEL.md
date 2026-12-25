@@ -143,10 +143,17 @@ The comparison counts a case here only when everything that the difference canno
   budgets. The comparison leaves out the status of such budgets; the eviction API refuses these pods anyway.
 - **A budget does not notice a new size without new pods.** The disruption controller watches pods, not the size
   of a workload. When a new size changes no pod at once, for example because a quota refuses the new pods or
-  because the pod that has to go is already stopping on a dead node, the status stays as it was
-  ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/disruption/disruption.go)). A drain
-  that waits for this budget goes on waiting until one of its pods changes, while the model lets it go on. The
-  comparison repeats the event in the model with a budget that sleeps until then, and accepts exactly those states.
+  because the pod that has to go is already stopping on a dead node, the status stays as it was until one of its pods
+  changes ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/disruption/disruption.go)).
+  The model counts again at once. This matters in both directions:
+  - after a smaller size the old status can still refuse an eviction, so a drain waits that goes on in the model;
+  - after a larger size **the old status can still allow an eviction that the new size forbids, so unlucky can miss an
+    outage there**.
+
+  unlucky prints a note for each budget with a percentage or `maxUnavailable` when a quota has no room for all pods at
+  the largest sizes. The comparison repeats the event in the model with a budget that sleeps until a pod changes, and
+  accepts exactly those states.
+
 - **A quota can let in one pod too many.** The quota controller adds up the pods in its cache. When that misses
   a pod that has just been created, it writes a usage that is too low
   ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/resourcequota/resource_quota_controller.go)).
