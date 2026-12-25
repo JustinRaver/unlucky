@@ -2,8 +2,17 @@
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 
-const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-const shared = { bundle: true, format: 'esm', legalComments: 'inline', logLevel: 'info' };
+const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+const { version } = JSON.parse(read('package.json'));
+const licences = `unlucky ${version}, https://github.com/JustinRaver/unlucky\n${read('LICENSE')}
+It contains yaml, https://github.com/eemeli/yaml\n${read('node_modules/yaml/LICENSE')}`;
+const shared = {
+  bundle: true,
+  format: 'esm',
+  banner: { js: `/*\n${licences}*/` },
+  legalComments: 'inline',
+  logLevel: 'info',
+};
 
 await build({
   ...shared,
