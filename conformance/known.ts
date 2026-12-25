@@ -1,7 +1,7 @@
 import type { Snapshot } from '../src/replay/snapshot.ts';
 
-/** Four things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
-export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice' | 'late-taint';
+/** Five things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
+export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice' | 'late-taint' | 'one-by-one';
 
 export interface Facts {
   /**
@@ -27,6 +27,8 @@ export interface Facts {
    * own: a pod that tolerates the taint for 0 seconds is replaced at once, and the scheduler may not know the taint yet.
    */
   placedAfterTaint?: Snapshot;
+  /** The states of the model when pods that go together are deleted one after the other. Slow, so only on demand. */
+  oneByOne?: () => Snapshot[];
 }
 
 /** The known reason why the cluster is in none of the states that the model allows, or `null`. */
@@ -47,6 +49,7 @@ export function explainDifference(seen: Snapshot, allowed: Snapshot[], facts: Fa
     allowed.some((model) => model.join('\n') === before.join('\n'))
   )
     return 'late-taint';
+  if (facts.oneByOne?.().some((model) => model.join('\n') === seen.join('\n'))) return 'one-by-one';
   // What follows from the number of pods is different as well.
   const isTotal = (line: string) => /^(PodDisruptionBudget|Service)\//.test(line);
   const isTwice = (line: string) => facts.replacedTwice.has(/^pod StatefulSet\/(\S+)/.exec(line)?.[1] ?? '');

@@ -140,6 +140,7 @@ class Running {
       exceedsQuota: this.#exceedsQuota(everything),
       replacedTwice,
       placedAfterTaint: this.#placedAfterTaint(everything),
+      oneByOne: () => (this.last && this.reference.settleOneByOne(this.last.before, this.last.event)) ?? [],
     });
   }
 

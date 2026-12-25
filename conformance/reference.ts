@@ -9,6 +9,16 @@ export function endpointLine(service: string, ready: number): string {
   return `Service/${service} has ${ready} ready endpoints`;
 }
 
+/** Whether the state still has all these pods, in the same phases. */
+function holds(state: State, pods: number[]): boolean {
+  const rest = [...pods];
+  for (let i = 0; i < state.count; i++) {
+    const index = rest.indexOf(state.pods[i]!);
+    if (index >= 0) rest.splice(index, 1);
+  }
+  return rest.length === 0;
+}
+
 /** Follows all the states that the model allows for a cluster of which only the settled states are seen. */
 export class Reference {
   readonly stepper: Stepper;
@@ -111,6 +121,74 @@ export class Reference {
         return own ? own.join('') : line;
       })
       .sort();
+  }
+
+  /**
+   * The settled states after an event when the pods that one step of a controller deletes go one after the other, with
+   * new pods and placements in between, or `null` when there are too many. For the scheduler a stopping pod does not
+   * count in a topology spread, so the place that a new pod may take depends on how many are stopping already.
+   */
+  settleOneByOne(before: State[], event: ClusterEvent): Snapshot[] | null {
+    const { stepper } = this;
+    const { possible } = this;
+    this.possible = before;
+    this.apply(event);
+    const starts = this.possible;
+    this.possible = possible;
+
+    const seen = new Set<string>();
+    const queue: { state: State; leaving: number[] }[] = [];
+    const arrive = (state: State, leaving: number[]) => {
+      state.sortPods();
+      const key = `${state.head.join()}|${state.pods.subarray(0, state.count).join()}|${leaving.join()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      queue.push({ state, leaving });
+    };
+    for (const state of starts) arrive(state, []);
+    stepper.filter = { events: false, controllersFirst: false, preferredNodes: false };
+    const settled: Snapshot[] = [];
+    for (let entry = queue.pop(); entry; entry = queue.pop()) {
+      if (seen.size > this.#maxStates) return null;
+      const { state, leaving } = entry;
+      for (const pod of new Set(leaving)) {
+        const next = this.#copy(state);
+        stepper.terminate(next, pod);
+        stepper.settle(next);
+        arrive(next, leaving.toSpliced(leaving.indexOf(pod), 1));
+      }
+      stepper.current.copyFrom(state);
+      let moves = 0;
+      stepper.expand((step, subject, detail) => {
+        if (isExternal(step) || step === Step.NodeBack) return;
+        moves++;
+        const victims = [...stepper.victims].sort((a, b) => a - b);
+        if (leaving.length > 0) {
+          const isOtherNode =
+            step === Step.TaintEviction && leaving.every((pod) => stepper.codec.node(pod) !== subject);
+          if (victims.length === 0 && holds(stepper.next, leaving)) arrive(this.#copy(stepper.next), leaving);
+          else if (victims.length > 0 && isOtherNode)
+            arrive(
+              this.#copy(state),
+              [...leaving, ...victims].sort((a, b) => a - b),
+            );
+          return;
+        }
+        arrive(this.#copy(stepper.next), []);
+        if (victims.length > 1) arrive(this.#withoutDeletions(state, step, subject, detail), victims);
+      });
+      if (moves === 0 && leaving.length === 0) settled.push(this.snapshot(state));
+    }
+    return settled;
+  }
+
+  /** What a step does before its first pod goes: a preemption reserves the node for its pod. */
+  #withoutDeletions(state: State, step: Step, pod: number, node: number): State {
+    const { codec } = this.stepper;
+    const next = this.#copy(state);
+    if (step === Step.Preempt)
+      next.pods[next.indexOf(pod)] = codec.pack(codec.kind(pod), node, Phase.Unscheduled);
+    return next;
   }
 
   /** Keeps the states that look like the cluster. */
