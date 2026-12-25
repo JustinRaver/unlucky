@@ -3,12 +3,21 @@ import { completeOptions, type PartialOptions, type SearchOptions } from '../che
 import { listBlocked, listLatentBlockers, namesOf, Runner } from '../check/run.ts';
 import type { Way } from '../check/ways.ts';
 import { chooseScope, without } from '../check/scope.ts';
-import type { Manifests, NodeSpec, Workload } from '../manifest/types.ts';
+import type { Manifests, NodeSpec } from '../manifest/types.ts';
 import type { EventKind } from '../model/options.ts';
 import { restrict, splitGroups } from '../model/groups.ts';
 import { compileWorld } from '../model/world.ts';
 import { listCandidates, type Candidate } from './candidates.ts';
 import { renderPatch } from './patch.ts';
+import {
+  applied,
+  describeTwoSteps,
+  idOf,
+  keepOldTemplates,
+  restarted,
+  withOldSizes,
+  atRest,
+} from './rollout.ts';
 
 export interface Fix {
   /** Workloads of the group that the fix is for. */
@@ -26,7 +35,7 @@ export interface Fix {
   patch: string;
   /** What to do by hand, in this order, because a patch would do harm. */
   steps: string[];
-  /** Workloads that get a new pod template, so that their pods are replaced; the search covers this rollout. */
+  /** Workloads that get a new pod template, so that their pods are replaced; the search covers this step. */
   rollouts: string[];
   /** True when the fix holds only while the scheduler places the pods as it prefers. */
   onlyLikely: boolean;
@@ -40,7 +49,7 @@ export interface Fix {
 const MOST_CHANGES = 3;
 /** Of what is left, for one search of workloads that a change brings together; most of these are small or hopeless. */
 const TOGETHER_SHARE = 1 / 8;
-const ROLLOUT: ReadonlySet<EventKind> = new Set(['rollout']);
+const NO_EVENTS: ReadonlySet<EventKind> = new Set();
 
 /**
  * For every group of workloads that can break: the cheapest combination of changes for which the same search,
@@ -68,6 +77,8 @@ interface Judgement {
   manifests: Manifests;
   /** See `Fix`. */
   sharedRoom: string[];
+  /** What to apply first, when the whole change in one step gets stuck. */
+  first: Manifests | null;
 }
 
 interface Choice {
@@ -231,13 +242,20 @@ class FixFinder {
       judgement: null,
     });
     if (isHopeless) return nothing(true);
+    const inTwoSteps = this.#applyInTwoSteps(group);
+    if (inTwoSteps) {
+      const fix = { ...noFix(workloads, 0), ...inTwoSteps };
+      return { fix, ids, changes: [], changed: current, judgement: null };
+    }
     let fallback: Choice | null = null;
-    for (const changes of combinations(listCandidates(group, current))) {
+    for (const changes of combinations(listCandidates(group, current, this.#nodes))) {
       if (!this.#hasAllowance()) return fallback ?? nothing(false);
-      const changed = applyAll(changes, current);
+      const changed = keepOldTemplates(current, applyAll(changes, current));
+      if (changes.some(({ isUseful }) => isUseful?.(changed) === false)) continue;
       const judgement = this.#judgeChange(current, changed, ids, others, fallback !== null);
       const isLikelyOnly = judgement.verdict === 'only-likely';
-      if (judgement.verdict === 'holds' || (isLikelyOnly && !fallback)) {
+      const value = valueOf(judgement);
+      if (value > valueOf(fallback?.judgement)) {
         const choice = {
           fix: {
             workloads,
@@ -250,7 +268,10 @@ class FixFinder {
                 kind === 'PodDisruptionBudget' &&
                 !current.budgets.some((budget) => budget.name === name && budget.namespace === namespace),
             ),
-            steps: changes.flatMap((change) => change.steps ?? []),
+            steps: [
+              ...changes.flatMap((change) => change.steps ?? []),
+              ...(judgement.first ? describeTwoSteps(judgement.first, changed) : []),
+            ],
             rollouts: namesOf({ ...changed, workloads: restarted(current, changed) }),
             onlyLikely: isLikelyOnly,
             tried,
@@ -262,7 +283,7 @@ class FixFinder {
           changed,
           judgement,
         };
-        if (!isLikelyOnly) return choice;
+        if (value === BEST) return choice;
         fallback = choice;
       }
       tried++;
@@ -297,12 +318,13 @@ class FixFinder {
     if (met.length === ids.size || met.some((id) => later.has(id))) return alone;
     const together = this.#judgeTogether(current, around);
     if (together.verdict === 'crowded') return { ...alone, manifests: around, sharedRoom: namesOf(around) };
-    return together.verdict === 'holds' ? { ...together, verdict: alone.verdict } : together;
+    if (together.verdict !== 'holds') return together;
+    return { ...together, verdict: alone.verdict, first: together.first ?? alone.first };
   }
 
   #judgeTogether(old: Manifests, changed: Manifests): Judgement {
     const isKnown = this.#crowded.some((known) => isSameInput(known, changed));
-    if (isKnown) return { verdict: 'crowded', states: 0, manifests: changed, sharedRoom: [] };
+    if (isKnown) return { verdict: 'crowded', states: 0, manifests: changed, sharedRoom: [], first: null };
     const judgement = this.#judgeWithRollout(old, changed, this.#allowance.part(TOGETHER_SHARE));
     if (judgement.verdict === 'crowded') this.#crowded.push(changed);
     return judgement;
@@ -368,22 +390,43 @@ class FixFinder {
   }
 
   /**
-   * `changed` can be a part of `old`.
-   * A new pod template starts a rollout, in which the old pods still follow the old rules.
+   * `changed` can be a part of `old`. The step from one to the other has to work, too, wherever the pods are now: the
+   * old ones still follow the old rules.
    */
   #judgeWithRollout(old: Manifests, changed: Manifests, allowance = this.#allowance): Judgement {
     const judgement = this.#judge(changed, this.#options, allowance);
-    const rollouts = restarted(old, changed);
-    if (rollouts.length === 0 || !isGood(judgement.verdict)) return judgement;
-    const oldTemplates = new Map(old.workloads.map((workload) => [idOf(workload), workload.template]));
-    const workloads = changed.workloads.map((workload) =>
-      rollouts.includes(workload)
-        ? { ...workload, oldTemplate: oldTemplates.get(idOf(workload))! }
-        : workload,
-    );
-    const model = { ...this.#options.model, events: ROLLOUT, budget: rollouts.length };
-    const { verdict } = this.#judge({ ...changed, workloads }, { ...this.#options, model }, allowance);
-    return isGood(verdict) ? judgement : { ...judgement, verdict };
+    // With a change to check, the search begins with what runs already.
+    if (!isGood(judgement.verdict) || changed.before || isSameInput(old, changed)) return judgement;
+    const verdict = this.#judgeStep(applied(old, changed), allowance);
+    if (isGood(verdict)) return judgement;
+    const first = withOldSizes(old, changed);
+    const isSafe =
+      first &&
+      isGood(this.#judgeStep(applied(old, first), allowance)) &&
+      isGood(this.#judgeStep(applied(first, changed), allowance));
+    return isSafe ? { ...judgement, first } : { ...judgement, verdict };
+  }
+
+  /** Whether the change comes to its end and keeps the services up, when nothing else happens. */
+  #judgeStep(change: Manifests, allowance = this.#allowance): Verdict {
+    const model = { ...this.#options.model, events: NO_EVENTS, budget: 0 };
+    return this.#judge(change, { ...this.#options, model, placement: 'any' }, allowance).verdict;
+  }
+
+  /** Whether the change that is checked needs no other manifests, only a rollout that ends before the sizes change. */
+  #applyInTwoSteps(group: Manifests): Pick<Fix, 'changes' | 'steps' | 'states'> | null {
+    const first = group.before && withOldSizes(group.before, group);
+    if (!first) return null;
+    const final = atRest(group);
+    const isSafe = isGood(this.#judgeStep(first)) && isGood(this.#judgeStep(applied(atRest(first), final)));
+    if (!isSafe) return null;
+    const { verdict, states } = this.#judge(final);
+    if (verdict !== 'holds') return null;
+    return {
+      changes: ['the same manifests, applied in two steps instead of one'],
+      steps: describeTwoSteps(first, group),
+      states,
+    };
   }
 
   #hasAllowance(): boolean {
@@ -393,7 +436,13 @@ class FixFinder {
   #judge(manifests: Manifests, options = this.#options, allowance = this.#allowance): Judgement {
     const runner = new Runner(this.#nodes, options, allowance, { stopAtFirst: true });
     const { found, blocked, unfinished, states } = runner.run(manifests);
-    const say = (verdict: Verdict): Judgement => ({ verdict, states, manifests, sharedRoom: [] });
+    const say = (verdict: Verdict): Judgement => ({
+      verdict,
+      states,
+      manifests,
+      sharedRoom: [],
+      first: null,
+    });
     if (blocked.length > 0 || found.some(({ ways, unlikely }) => ways.length > 0 && !unlikely)) {
       return say('broken');
     }
@@ -414,22 +463,21 @@ function applyAll(changes: Candidate[], manifests: Manifests): Manifests {
   return changes.reduce((changed, { apply }) => apply(changed), manifests);
 }
 
-function idOf({ kind, namespace, name }: Workload): string {
-  return `${kind}/${namespace}/${name}`;
-}
-
 function idsOf({ workloads }: Manifests): ReadonlySet<string> {
   return new Set(workloads.map(idOf));
 }
 
-function isGood(verdict: Verdict): boolean {
-  return verdict === 'holds' || verdict === 'only-likely';
+const BEST = 3;
+
+/** A fix that holds comes before one that needs a likely placement, and one step before two. */
+function valueOf(judgement: Judgement | null | undefined): number {
+  if (!judgement || !isGood(judgement.verdict)) return 0;
+  if (judgement.verdict === 'only-likely') return 1;
+  return judgement.first ? 2 : BEST;
 }
 
-/** Workloads whose pods a change replaces. */
-function restarted(old: Manifests, changed: Manifests): Workload[] {
-  const templates = new Map(old.workloads.map((workload) => [idOf(workload), workload.template]));
-  return changed.workloads.filter((workload) => workload.template !== templates.get(idOf(workload)));
+function isGood(verdict: Verdict): boolean {
+  return verdict === 'holds' || verdict === 'only-likely';
 }
 
 /** Objects that no change touched are the same objects in memory. */
@@ -457,7 +505,7 @@ function noFix(workloads: string[], tried: number): Fix {
   };
 }
 
-/** All sets of at most three changes that do not exclude each other, cheapest first. */
+/** All sets of at most three changes that do not exclude each other: first those that keep a rule about zones, then the cheapest. */
 function combinations(candidates: Candidate[]): Candidate[][] {
   const sets: Candidate[][] = [];
   const extend = (chosen: Candidate[], from: number) => {
@@ -470,5 +518,6 @@ function combinations(candidates: Candidate[]): Candidate[][] {
   };
   extend([], 0);
   const costOf = (set: Candidate[]) => set.reduce((total, { cost }) => total + cost, 0);
-  return sets.sort((a, b) => costOf(a) - costOf(b) || a.length - b.length);
+  const losses = (set: Candidate[]) => Number(set.some(({ givesUpZones }) => givesUpZones));
+  return sets.sort((a, b) => losses(a) - losses(b) || costOf(a) - costOf(b) || a.length - b.length);
 }

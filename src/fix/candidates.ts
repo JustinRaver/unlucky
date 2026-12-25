@@ -3,6 +3,7 @@ import { matches, selectorFromLabels, type Labels } from '../manifest/selector.t
 import type {
   DisruptionBudget,
   Manifests,
+  NodeSpec,
   PodAffinityTerm,
   SpreadConstraint,
   Workload,
@@ -14,6 +15,10 @@ export interface Candidate {
   title: string;
   /** Smaller is better: 1 changes a rule, 2 costs room or freedom of placement, 3 needs a new object. */
   cost: number;
+  /** Afterwards several pods can be in one zone, so anything that avoids this comes first. */
+  givesUpZones?: boolean;
+  /** Whether it helps next to the other changes; left out when it always can. */
+  isUseful?: (changed: Manifests) => boolean;
   /** Two candidates that touch the same thing exclude each other. */
   touches: string;
   apply: (manifests: Manifests) => Manifests;
@@ -29,14 +34,19 @@ const APPS = 'apps/v1';
 const POLICY = 'policy/v1';
 
 /** `all` are the manifests that this group of workloads comes from. */
-export function listCandidates(manifests: Manifests, all: Manifests): Candidate[] {
+export function listCandidates(manifests: Manifests, all: Manifests, nodes: NodeSpec[] = []): Candidate[] {
   return [
-    ...manifests.workloads.flatMap((workload) => forWorkload(manifests, workload, all)),
+    ...manifests.workloads.flatMap((workload) => forWorkload(manifests, workload, all, nodes)),
     ...manifests.budgets.flatMap((budget) => forBudget(manifests, budget)),
   ];
 }
 
-function forWorkload(manifests: Manifests, workload: Workload, all: Manifests): Candidate[] {
+function forWorkload(
+  manifests: Manifests,
+  workload: Workload,
+  all: Manifests,
+  nodes: NodeSpec[],
+): Candidate[] {
   const { kind, name, title: ownTitle } = workload;
   if (kind === 'Pod' || kind === 'DaemonSet') return [];
   const id = `${kind}/${ownTitle}`;
@@ -151,8 +161,57 @@ function forWorkload(manifests: Manifests, workload: Workload, all: Manifests): 
       );
     }
   }
-  found.push(...placement(workload, change));
+  found.push(...perNode(workload, nodes), ...placement(workload, change));
   return found;
+}
+
+const isZonal = ({ topologyKey }: PodAffinityTerm) => topologyKey === ZONE;
+
+/** One pod for each zone cannot hold when more pods are wanted than there are zones; one for each node can. */
+function perNode(workload: Workload, nodes: NodeSpec[]): Candidate[] {
+  const { kind, title, template } = workload;
+  const zones = new Set(nodes.flatMap(({ labels }) => labels[ZONE] ?? [])).size;
+  if (kind === 'Pod' || kind === 'DaemonSet' || !template.antiAffinity.some(isZonal) || zones === 0)
+    return [];
+  const antiAffinity = template.antiAffinity.map((term) =>
+    isZonal(term) ? { ...term, topologyKey: HOSTNAME } : term,
+  );
+  const id = `${kind}/${title}`;
+  return [
+    {
+      title:
+        `${id}: required pod anti-affinity over ${HOSTNAME} instead of ${ZONE}. ` +
+        'Several pods can then share a zone',
+      cost: 2,
+      givesUpZones: true,
+      touches: `${id} anti-affinity`,
+      isUseful: ({ workloads }) => workloads.some((own) => isSame(own, workload) && own.replicas > zones),
+      apply: (all) => ({
+        ...all,
+        workloads: all.workloads.map((own) =>
+          isSame(own, workload) ? { ...own, template: { ...own.template, antiAffinity } } : own,
+        ),
+      }),
+      patch: () => [
+        {
+          apiVersion: APPS,
+          kind,
+          metadata: metadataOf(workload),
+          spec: {
+            template: {
+              spec: {
+                affinity: {
+                  podAntiAffinity: {
+                    requiredDuringSchedulingIgnoredDuringExecution: antiAffinity.map(termYaml),
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+  ];
 }
 
 type MakeChange = (
@@ -218,8 +277,8 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
       ...template.preferredAntiAffinity,
       ...template.antiAffinity.map((term) => ({ ...term, weight: 100 })),
     ];
-    found.push(
-      change(
+    found.push({
+      ...change(
         'required pod anti-affinity becomes preferred',
         2,
         'anti-affinity',
@@ -240,7 +299,8 @@ function placement(workload: Workload, change: MakeChange): Candidate[] {
           },
         },
       ),
-    );
+      ...(template.antiAffinity.some(isZonal) ? { givesUpZones: true } : {}),
+    });
   }
   return found;
 }
