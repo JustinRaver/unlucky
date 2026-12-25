@@ -64,7 +64,9 @@ async function replayEach(
       continue;
     }
     if (!way.confirmed) {
-      print('  Not replayed: the search could not repeat this way on the full cluster.\n');
+      print(
+        '  Not replayed: the search ran out of states before it could check this way without a shortcut.\n',
+      );
       continue;
     }
     const cluster = await KwokCluster.start(`unlucky-replay-${process.pid}-${index}`, true);

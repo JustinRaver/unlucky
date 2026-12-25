@@ -30,7 +30,7 @@ export interface Way {
   events: number;
   trace: Trace;
   stepper: Stepper;
-  /** False when the trace could not be repeated on the full cluster within the limit of states. */
+  /** False when a shortcut of the search found this, and the limits did not allow to check it without. */
   confirmed: boolean;
 }
 

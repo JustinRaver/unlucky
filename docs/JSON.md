@@ -37,19 +37,22 @@ meaning; new fields can appear at any time. The types are in
 
 `trace` and `likely` have these fields:
 
-| Field               | Meaning                                                                                          |
-| ------------------- | ------------------------------------------------------------------------------------------------ |
-| `start[]`           | where the pods run at first: `workload`, `node`, number of `pods`                                |
-| `unlikelyPlacement` | the way needs a node that the default scores do not prefer                                       |
-| `confirmed`         | `false` when the way comes from the simplified cluster and could not be repeated on the full one |
-| `steps[]`           | `step` (its kind), `event` (counts for the budget), `text`, `effects[]`                          |
+| Field               | Meaning                                                                                               |
+| ------------------- | ----------------------------------------------------------------------------------------------------- |
+| `start[]`           | where the pods run at first: `workload`, `node`, number of `pods`                                     |
+| `unlikelyPlacement` | the way needs a node that the default scores do not prefer                                            |
+| `confirmed`         | `false` when a shortcut of the search found the way, and the limits did not allow to check it without |
+| `steps[]`           | `step` (its kind), `event` (counts for the budget), `text`, `effects[]`                               |
 
 An effect is a service whose number of ready pods changes: `service`, `before`, `wantedBefore`, `after`,
 `wantedAfter`.
 
 Kinds of steps that are events: `rollout`, `bad-rollout`, `drain`, `node-failure`, `zone-failure`, `crash`,
-`scale-down`, `scale-up`. A check with `--before` begins with the
-step `apply`, which is no event: the new manifests replace the old ones. The other steps are `revert`, `sync-deployment`, `delete-pods`, `create-pods`, `sync-stateful-set`, `sync-daemon-set`, `schedule`, `preempt`, `sync-budget`, `pod-started`, `pod-ready`, `pod-available`, `pod-gone`, `evict`, `drain-done`, `node-detected`, `taint-eviction`, `node-back` and `autoscaler-restores`.
+`scale-down`, `scale-up`. A check with `--before` begins with the step `apply`, which is no event: the new manifests
+replace the old ones. The other steps are `revert`, `sync-deployment`, `delete-pods`, `create-pods`,
+`sync-stateful-set`, `sync-daemon-set`, `schedule`, `preempt`, `sync-budget`, `pod-started`, `pod-ready`,
+`pod-available`, `pod-gone`, `evict`, `drain-done`, `node-detected`, `taint-eviction`, `node-back` and
+`autoscaler-restores`.
 
 ## A fix
 
@@ -70,7 +73,7 @@ step `apply`, which is no event: the new manifests replace the old ones. The oth
 ## Bounds
 
 `states` and `transitions` that the search visited, `seconds`, `complete`, and every option with an influence:
-`maxStates`, `maxSeconds`, `budget`, `failureBudget`, `events`, `parallelDrains`, `races`, `nodesReturn`,
-`drainedNodes` (`return`, `stay` or `leave`), `placement` (`likely-first`, `likely` or `any`), `nodes`, `zones`,
-`nodeSize`, `inventedNodes`, `startsWithChange` (with `--before`), and `groups` (workloads that cannot influence each other are searched alone). The minimum of
-ready pods is in `checked[]`.
+`maxStates`, `maxSeconds`, `budget`, `failureBudget`, `events`, `parallelDrains`, `races`, `nodesReturn`, `drainedNodes`
+(`return`, `stay` or `leave`), `placement` (`likely-first`, `likely` or `any`), `nodes`, `zones`, `nodeSize`,
+`inventedNodes`, `startsWithChange` (with `--before`), and `groups` (workloads that cannot influence each other are
+searched alone). The minimum of ready pods is in `checked[]`.

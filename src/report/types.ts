@@ -101,8 +101,8 @@ export interface StoryTrace {
   /** The scheduler took a node somewhere that its default scoring does not like best. */
   unlikelyPlacement: boolean;
   /**
-   * False when the trace comes from a cluster that the search simplified and could not be confirmed on the
-   * full one within the limits.
+   * False when the search found the trace with one of its shortcuts and could not check it without them within the
+   * limits.
    */
   confirmed: boolean;
   steps: StoryStep[];

@@ -372,7 +372,7 @@ export function showReport(
         element(
           'p',
           { class: 'soft' },
-          'The search found this on a simplified cluster and ran out of states before it could repeat it on the full one.',
+          'The search found this with a shortcut and ran out of states before it could check it without.',
         ),
       );
     }
