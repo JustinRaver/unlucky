@@ -9,6 +9,8 @@ export interface Facts {
    * not the size of a workload, so a new size that changes no pod at once leaves the status as it was.
    */
   oldBudgets: ReadonlySet<string>;
+  /** The states of the model when these budgets keep their old status, so that a drain waits or goes on by it. */
+  withOldBudgets?: Snapshot[];
   /**
    * The pods need more than a quota allows. The quota controller adds up the pods of its cache. When it misses a
    * pod that has just been created, it writes a usage that is too low, and the API server lets in too many.
@@ -36,6 +38,7 @@ export function explainDifference(seen: Snapshot, allowed: Snapshot[], facts: Fa
     return allowed.some((model) => keep(model, ignored).join('\n') === own.join('\n'));
   };
   if (facts.oldBudgets.size > 0 && isSame(isOldBudget)) return 'old-budget';
+  if (facts.withOldBudgets?.some((model) => model.join('\n') === seen.join('\n'))) return 'old-budget';
   const late = facts.placedAfterTaint ?? [];
   const { more: before, less: unseen } = compareLines(seen, late);
   if (

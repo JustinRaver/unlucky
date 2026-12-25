@@ -7,6 +7,7 @@ import { defaultNodes } from '../src/manifest/cluster.ts';
 import { parseManifests } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
+import type { State } from '../src/model/state.ts';
 import { compileWorld, type World } from '../src/model/world.ts';
 import { ApiError } from '../src/replay/api.ts';
 import { KwokCluster } from '../src/replay/cluster.ts';
@@ -27,6 +28,9 @@ import { endpointLine, Reference } from './reference.ts';
  * The cases share a cluster, so a case can lose all of its nodes while others are still ready, and only without any
  * ready node Kubernetes stops its evictions. This node stands for the others; no pod of a case may go there.
  */
+/** After these a workload can have another size; an autoscaler goes back to the size from the manifest at a rollout. */
+const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout']);
+
 const OUTSIDER = { ...defaultNodes(1, 1)[0]!, name: 'outsider', invented: false };
 
 const MAX_MODEL_STATES = 300_000;
@@ -65,6 +69,8 @@ class Running {
   known: Known | null = null;
   stepBegan = new Date();
   readonly namespaces: ReadonlySet<string>;
+  /** The last event and the states of the model before it. */
+  last: { event: ClusterEvent; before: State[] } | null = null;
   /** What the last comparison that failed looked at. */
   #failed: { seen: Snapshot; allowed: Snapshot[]; everything: Everything } | null = null;
 
@@ -130,10 +136,22 @@ class Running {
     const oldBudgets = oldBudgetsOf(this.world, everything);
     return explainDifference(seen, allowed, {
       oldBudgets,
+      withOldBudgets: this.#withOldBudgets(oldBudgets),
       exceedsQuota: this.#exceedsQuota(everything),
       replacedTwice,
       placedAfterTaint: this.#placedAfterTaint(everything),
     });
+  }
+
+  /** What a drain does or does not do while the status of a budget is old. */
+  #withOldBudgets(names: ReadonlySet<string>): Snapshot[] {
+    if (!this.last || names.size === 0) return [];
+    const { event, before } = this.last;
+    if (!CHANGES_SIZE.has(event.kind)) return [];
+    const budgets = [...this.world.budgets.keys()].filter((index) =>
+      names.has(this.world.budgets[index]!.spec.name),
+    );
+    return this.reference.settleWithOldBudgets(before, event, budgets) ?? [];
   }
 
   #placedAfterTaint(everything: Everything): Snapshot {
@@ -362,6 +380,7 @@ async function applyEvent(
       await api.patch(spec.kind, spec.namespace, spec.name, { spec: { template, ...replicas } });
     }
   }
+  running.last = { event, before: reference.possible };
   reference.apply(event);
   if (running.strictHolds) strict.apply(event);
 }

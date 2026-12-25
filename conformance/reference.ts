@@ -53,6 +53,66 @@ export class Reference {
     return settled;
   }
 
+  /**
+   * The settled states after an event when the controller of these budgets sleeps until one of their pods changes, or
+   * `null` when there are too many. A new size alone does not wake it up: disruption.go watches pods and budgets.
+   */
+  settleWithOldBudgets(before: State[], event: ClusterEvent, budgets: number[]): Snapshot[] | null {
+    const { stepper } = this;
+    const { budget: at, budgetSize } = stepper.codec.layout;
+    const podsOf = (state: State, budget: number) =>
+      Array.from(state.pods.subarray(0, state.count))
+        .filter((pod) => stepper.world.budgets[budget]!.kinds[stepper.codec.kind(pod)] === 1)
+        .sort((a, b) => a - b)
+        .join();
+    const seen = new Set<string>();
+    const queue: { state: State; asleep: number[] }[] = [];
+    const arrive = (from: State, state: State, sleeping: number[]) => {
+      const asleep = sleeping.filter((budget) => podsOf(from, budget) === podsOf(state, budget));
+      for (const budget of asleep) {
+        const status = at + budget * budgetSize;
+        for (let word = status; word < status + budgetSize; word++) state.head[word] = from.head[word]!;
+      }
+      state.sortPods();
+      const key = `${state.head.join()}|${state.pods.subarray(0, state.count).join()}|${asleep.join()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      queue.push({ state, asleep });
+    };
+    for (const state of before) for (const next of this.#after(state, event)) arrive(state, next, budgets);
+    stepper.filter = { events: false, controllersFirst: false, preferredNodes: false };
+    const settled: Snapshot[] = [];
+    for (let entry = queue.pop(); entry; entry = queue.pop()) {
+      if (seen.size > this.#maxStates) return null;
+      const { state, asleep } = entry;
+      stepper.current.copyFrom(state);
+      let moves = 0;
+      stepper.expand((step, subject) => {
+        if (isExternal(step) || step === Step.NodeBack) return;
+        if (step === Step.SyncBudget && asleep.includes(subject)) return;
+        moves++;
+        arrive(state, this.#copy(stepper.next), asleep);
+      });
+      if (moves === 0) settled.push(this.#snapshotWithOldBudgets(state, asleep));
+    }
+    return settled;
+  }
+
+  #snapshotWithOldBudgets(state: State, asleep: number[]): Snapshot {
+    const { world, codec } = this.stepper;
+    const { budget: at, budgetSize } = codec.layout;
+    const old = asleep.map((budget) => [
+      `PodDisruptionBudget/${world.budgets[budget]!.spec.title} allows `,
+      state.head[at + budget * budgetSize]!,
+    ]);
+    return this.snapshot(state)
+      .map((line) => {
+        const own = old.find(([start]) => line.startsWith(String(start)));
+        return own ? own.join('') : line;
+      })
+      .sort();
+  }
+
   /** Keeps the states that look like the cluster. */
   keep(seen: Snapshot): number {
     const text = seen.join('\n');
