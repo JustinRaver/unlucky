@@ -45,7 +45,7 @@ export function applyChange(
 }
 
 /** A state of the old world in the numbers of the new one. */
-function translate(stepper: Stepper, oldStepper: Stepper, old: WorldBefore, state: State): State {
+export function translate(stepper: Stepper, oldStepper: Stepper, old: WorldBefore, state: State): State {
   const { world, codec } = stepper;
   const { layout } = codec;
   const from = oldStepper.codec;
@@ -79,7 +79,8 @@ function translate(stepper: Stepper, oldStepper: Stepper, old: WorldBefore, stat
   return before;
 }
 
-function apply(stepper: Stepper, old: WorldBefore, before: State): State {
+/** The victims of the stepper are the pods that go with their workload. */
+export function apply(stepper: Stepper, old: WorldBefore, before: State): State {
   const { world, codec, current } = stepper;
   current.copyFrom(before);
   const next = stepper.begin();

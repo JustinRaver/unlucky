@@ -87,7 +87,7 @@ export function makeWorkload(random: Random, setting: Setting, index: number): M
   };
 }
 
-function makeTolerations(random: Random): Json[] {
+export function makeTolerations(random: Random): Json[] {
   const tolerations: Json[] = [];
   if (random.chance(0.15)) tolerations.push({ key: 'team', operator: 'Exists' });
   if (random.chance(0.08)) {
@@ -106,7 +106,7 @@ function makeTolerations(random: Random): Json[] {
   return tolerations;
 }
 
-function makeContainers(random: Random, isTight: boolean): Json {
+export function makeContainers(random: Random, isTight: boolean): Json {
   const container = (name: string, more: Json = {}): Json => {
     const amounts = {
       ...(isTight || random.chance(0.2) ? { cpu: random.pick(['250m', '500m', '1']) } : {}),
@@ -149,7 +149,7 @@ function makeAutoscaler(random: Random, kind: string, metadata: Json, least: num
   };
 }
 
-function makeStrategy(random: Random, kind: string): Json {
+export function makeStrategy(random: Random, kind: string): Json {
   if (kind === 'Deployment') {
     if (random.chance(0.15)) return { strategy: { type: 'Recreate' } };
     if (random.chance(0.3)) return {};
@@ -177,7 +177,7 @@ function makeStrategy(random: Random, kind: string): Json {
   return { updateStrategy: { type: 'RollingUpdate', rollingUpdate } };
 }
 
-function makePlacement(
+export function makePlacement(
   random: Random,
   { own, namespaces }: Setting,
   labels: { app: string; tier: string },

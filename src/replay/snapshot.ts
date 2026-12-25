@@ -1,7 +1,7 @@
 import { budgetStatus } from '../model/disruption.ts';
 import { Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import type { ModelBudget, World } from '../model/world.ts';
+import { type ModelBudget, realKind, type World } from '../model/world.ts';
 import type { KubeObject } from './api.ts';
 import { MARK } from './stages.ts';
 
@@ -35,8 +35,9 @@ export function lineOfModelPod({ world, codec }: Stepper, pod: number): string {
   const name = codec.node(pod) < 0 ? '' : world.nodes[codec.node(pod)]!.name;
   const own = spec.kind === 'StatefulSet' ? ordinal : null;
   const isWaiting = phase === Phase.Unscheduled;
+  const owner = `${realKind(spec)}/${spec.title}`;
   const state = isWaiting && spec.kind === 'DaemonSet' ? waitingFor(name) : PHASE_NAMES[phase]!;
-  return podLine(`${spec.kind}/${spec.title}`, own, revision, isWaiting ? '' : name, state);
+  return podLine(owner, own, revision, isWaiting ? '' : name, state);
 }
 
 export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
@@ -78,15 +79,16 @@ export function lineOfClusterPod(world: World, { replicaSets }: Observed, pod: K
   const owner = pod.metadata.ownerReferences?.find((reference) => reference.controller);
   const set =
     owner?.kind === 'ReplicaSet' ? replicaSets.find(({ metadata }) => metadata.uid === owner.uid) : null;
-  const deployment = set?.metadata.ownerReferences?.[0]?.name;
+  const deployment = set?.metadata.ownerReferences?.[0]?.name ?? deletedDeployment(world, pod);
   const kind = deployment ? 'Deployment' : (owner?.kind ?? 'Pod');
   const name = deployment ?? owner?.name ?? pod.metadata.name;
   const phase = phaseOf(pod);
   const workload = world.workloads.find(
-    ({ spec }) => spec.kind === kind && spec.name === name && spec.namespace === pod.metadata.namespace,
+    ({ spec }) => realKind(spec) === kind && spec.name === name && spec.namespace === pod.metadata.namespace,
   );
   if (phase === 'stopping' && workload && !workload.keepsTerminating) return null;
-  const ordinal = kind === 'StatefulSet' ? Number(pod.metadata.name.split('-').at(-1)) : null;
+  const hasOrdinal = kind === 'StatefulSet' && !workload?.spec.deletedKind;
+  const ordinal = hasOrdinal ? Number(pod.metadata.name.split('-').at(-1)) : null;
   const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
   const state = phase === 'waiting' && kind === 'DaemonSet' ? waitingFor(targetOf(pod)) : phase;
   return podLine(
@@ -98,6 +100,17 @@ export function lineOfClusterPod(world: World, { replicaSets }: Observed, pod: K
   );
 }
 
+/** The ReplicaSet of a deleted Deployment is gone, too; its name was the one of the Deployment and a hash. */
+function deletedDeployment({ workloads }: World, { metadata }: KubeObject): string | undefined {
+  const owner = metadata.ownerReferences?.find(({ controller }) => controller);
+  if (owner?.kind !== 'ReplicaSet') return undefined;
+  const name = owner.name.replace(/-[^-]+$/, '');
+  return workloads.find(
+    ({ spec }) =>
+      spec.deletedKind === 'Deployment' && spec.name === name && spec.namespace === metadata.namespace,
+  )?.spec.name;
+}
+
 export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
   const lines: Snapshot = [];
   for (const pod of observed.pods) {
@@ -106,8 +119,9 @@ export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
   }
   for (const { kind, metadata, spec } of observed.scaled) {
     const own = world.workloads.find(
-      (workload) => workload.spec.kind === kind && isNamed(workload, metadata),
+      (workload) => realKind(workload.spec) === kind && isNamed(workload, metadata),
     );
+    if (own?.spec.deletedKind) continue;
     lines.push(`${kind}/${own?.spec.title ?? metadata.name} wants ${Number(spec?.replicas)}`);
   }
   const budgets = comparableBudgets(world);

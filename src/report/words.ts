@@ -6,7 +6,7 @@ import { preferredNodes } from '../model/scoring.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isEvent, Step, STEP_NAMES } from '../model/steps.ts';
-import { kindOf, type ModelBudget, type ModelService, type ModelWorkload } from '../model/world.ts';
+import { kindOf, type ModelBudget, type ModelService, type ModelWorkload, realKind } from '../model/world.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { StoryStep } from './types.ts';
 import { durationOf, openWindow } from './windows.ts';
@@ -63,7 +63,7 @@ export class Narrator {
   }
 
   workloadName({ spec }: ModelWorkload): string {
-    return `${spec.deletedKind ?? spec.kind}/${spec.title}`;
+    return `${realKind(spec)}/${spec.title}`;
   }
 
   /** `db-1` for a pod of a StatefulSet, `a pod of web` for the others; with the version when it matters. */

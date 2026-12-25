@@ -64,9 +64,11 @@ async function main(): Promise<number> {
   const compared = results.reduce((sum, running) => sum + running.compared, 0);
   const late = results.reduce((sum, running) => sum + running.late, 0);
   const strict = results.filter((running) => running.outcome === 'same' && running.strict).length;
+  const templates = results.filter(({ change }) => change === 'template').length;
+  const others = results.filter(({ change }) => change === 'other').length;
   const large = results.filter((running) => running.outcome === 'too large').map(({ seed }) => seed);
   console.log(
-    `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
+    `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases (${templates} apply manifests with another pod template, ${others} other changes), ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
       `${amount('known')} show a known difference (${known('old-budget')} an old budget status, ` +
       `${known('exceeded-quota')} a quota that let in too many pods, ${known('replaced-twice')} a pod replaced twice, ${known('late-taint')} a pod placed before the scheduler saw a taint, ` +

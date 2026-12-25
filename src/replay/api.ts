@@ -80,6 +80,12 @@ export class KubeApi {
     return this.request('PATCH', path, patch, 'application/strategic-merge-patch+json');
   }
 
+  /** Unlike a merge it leaves nothing of the old spec. */
+  replaceSpec(kind: string, namespace: string, name: string, value: object): Promise<unknown> {
+    const patch = [{ op: 'replace', path: '/spec', value }];
+    return this.request('PATCH', this.path(kind, namespace, name), patch, 'application/json-patch+json');
+  }
+
   /** Returns the HTTP status: 201 when the pod may go, 429 and 500 when a budget is in the way, 404 when it is gone. */
   async evict(namespace: string, name: string): Promise<{ status: number; message: string }> {
     const eviction = { apiVersion: 'policy/v1', kind: 'Eviction', metadata: { name, namespace } };

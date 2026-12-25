@@ -4,11 +4,12 @@ import { readyEndpoints } from '../model/goals.ts';
 import { NodeFlag, Phase, type State } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isController, Step } from '../model/steps.ts';
-import { allowedSize, kindOf, type ModelService, type ModelWorkload } from '../model/world.ts';
+import { allowedSize, kindOf, type ModelService, type ModelWorkload, realKind } from '../model/world.ts';
 import { count, Narrator } from '../report/words.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
+import { applyManifests, WORKLOAD_KINDS, workloadOf } from './apply.ts';
 import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
 import { isBoundAtBirth, isByOrdinal, placementOrder } from './order.ts';
@@ -59,14 +60,17 @@ export class Replay {
   readonly #stepper: Stepper;
   readonly #way: Way;
   readonly #files: SourceFile[];
+  /** What runs before the change that the story begins with; `null` when there is none. */
+  readonly #oldFiles: SourceFile[] | null;
   readonly #namespaces: ReadonlySet<string>;
 
-  constructor(cluster: KwokCluster, way: Way, files: SourceFile[]) {
+  constructor(cluster: KwokCluster, way: Way, files: SourceFile[], oldFiles: SourceFile[] = []) {
     this.#cluster = cluster;
     this.#driver = new Driver(cluster, true);
     this.#stepper = way.stepper;
     this.#way = way;
     this.#files = files;
+    this.#oldFiles = way.stepper.world.before ? oldFiles : null;
     this.#namespaces = new Set(way.stepper.world.workloads.map(({ spec }) => spec.namespace));
   }
 
@@ -84,7 +88,9 @@ export class Replay {
     await this.#start(trace.start).catch((error: unknown) => {
       throw isShort && error instanceof MissingPod ? new OtherChoice(QUOTA_RACE) : error;
     });
-    difference = (await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start));
+    difference = this.#oldFiles
+      ? await this.#compare(trace.start, (line) => !this.#dependsOnChange(line))
+      : ((await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start)));
     if (isShort && difference) throw new OtherChoice(QUOTA_RACE);
     report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
     // The first of the steps so far is the start.
@@ -142,19 +148,29 @@ export class Replay {
     const { world, codec } = this.#stepper;
     for (const node of world.nodes) await api.create(clusterNode(node, world.resourceNames));
     await this.#driver.untilQuiet();
-    const objects = clusterObjects(this.#files, { gated: true });
+    const files = this.#oldFiles ?? this.#files;
+    const objects = clusterObjects(files, { gated: true });
     const existing = new Set((await api.list('Namespace')).map(({ metadata }) => metadata.name));
     for (const name of this.#namespaces) {
       if (existing.has(name)) continue;
-      const own = objects.find(({ kind, metadata }) => kind === 'Namespace' && metadata.name === name);
+      const own = [...objects, ...clusterObjects(this.#files)].find(
+        ({ kind, metadata }) => kind === 'Namespace' && metadata.name === name,
+      );
       await api.create(own ?? { apiVersion: 'v1', kind: 'Namespace', metadata: { name } });
     }
     await this.#untilServiceAccounts();
-    const order = placementOrder(this.#stepper, state);
+    // Before a change some pods can wait for a node; the change may give them one.
+    const running = this.#stepper.newState();
+    running.copyFrom(state);
+    for (let i = running.count - 1; i >= 0; i--)
+      if (codec.phase(running.pods[i]!) === Phase.Unscheduled) running.removeAt(i);
+    const order = placementOrder(this.#stepper, running);
     const byOrdinal = isByOrdinal(this.#stepper, order);
     const adopting: KubeObject[] = [];
     const later = new Map<ModelWorkload, KubeObject>();
-    const own = new Set(world.workloads.map(({ spec }) => `${spec.kind}/${spec.namespace}/${spec.name}`));
+    const own = new Set(
+      world.workloads.map(({ spec }) => `${realKind(spec)}/${spec.namespace}/${spec.name}`),
+    );
     for (const object of objects) {
       const namespace = object.metadata.namespace ?? 'default';
       if (object.kind === 'Namespace' || object.kind === 'Node') continue;
@@ -165,18 +181,14 @@ export class Replay {
         continue;
       }
       if (!this.#namespaces.has(namespace)) continue;
-      const workload = world.workloads.find(
-        ({ spec }) =>
-          spec.kind === object.kind && spec.namespace === namespace && spec.name === object.metadata.name,
-      );
-      if (!workload && ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Pod'].includes(object.kind!))
-        continue;
+      const workload = workloadOf(world, object);
+      if (!workload && WORKLOAD_KINDS.has(object.kind!)) continue;
       if (workload && ('replicas' in object.spec! || workload.autoscaler)) {
         object.spec!.replicas = new Narrator(this.#stepper).wantedReplicas(state, workload);
       }
       if (workload) {
         const pod = (object.kind === 'Pod' ? object : object.spec!.template) as KubeObject;
-        relaxPod(pod.spec!, workload.spec.template, world.nodes);
+        relaxPod(pod.spec!, workload.spec.oldTemplate ?? workload.spec.template, world.nodes);
       }
       if (!byOrdinal && object.kind === 'StatefulSet' && object.spec!.podManagementPolicy !== 'Parallel') {
         adopting.push(structuredClone(object));
@@ -197,7 +209,11 @@ export class Replay {
     // Nobody creates a Pod again that a quota refused, so these come before the controllers can take the room.
     for (const pod of order) {
       const workload = this.#stepper.workloadOf(pod);
-      if (workload.spec.kind === 'Pod' && workload.quotas.length > 0 && !isBoundAtBirth(this.#stepper, pod))
+      if (
+        realKind(workload.spec) === 'Pod' &&
+        workload.quotas.length > 0 &&
+        !isBoundAtBirth(this.#stepper, pod)
+      )
         await createWorkload(workload);
     }
     for (const pod of order) {
@@ -214,10 +230,18 @@ export class Replay {
     for (const set of adopting) await this.#adopt(set);
     await this.#driver.untilQuiet();
     await this.#driver.pause(
-      pausedDeployments(this.#files).filter(({ metadata: { namespace = 'default', name } }) =>
+      pausedDeployments(files).filter(({ metadata: { namespace = 'default', name } }) =>
         own.has(`Deployment/${namespace}/${name}`),
       ),
     );
+  }
+
+  /** Whether the model shows it with the rules of the new manifests, also in the state before them. */
+  #dependsOnChange(line: string): boolean {
+    const { workloads, before } = this.#stepper.world;
+    const isNew = ({ spec, index }: ModelWorkload) =>
+      !before!.workloads.includes(index) && line.startsWith(`${spec.kind}/${spec.title} wants `);
+    return line.startsWith('PodDisruptionBudget/') || workloads.some(isNew);
   }
 
   /** The garbage collector of pods deletes what is on a node that does not exist, and the owner replaces it. */
@@ -259,6 +283,15 @@ export class Replay {
           (node) => (before.head[codec.layout.node + node]! ^ after.head[codec.layout.node + node]!) & flag,
         );
     switch (step) {
+      case Step.Apply:
+        await applyManifests(this.#cluster, this.#driver, this.#stepper, after, {
+          files: this.#files,
+          oldFiles: this.#oldFiles!,
+          namespaces: this.#namespaces,
+          gated: true,
+        });
+        for (const namespace of this.#namespaces) await this.#driver.touchBudgets(namespace);
+        return;
       case Step.Rollout:
       case Step.BadRollout:
       case Step.Revert: {
@@ -434,10 +467,10 @@ export class Replay {
     }
   }
 
-  async #compare(state: State): Promise<ReplayResult['difference']> {
+  async #compare(state: State, isComparable = (_: string) => true): Promise<ReplayResult['difference']> {
     const observed = observe(await this.#atRest(), this.#namespaces);
-    const real = snapshotOfCluster(this.#stepper.world, observed);
-    const model = snapshotOfModel(this.#stepper, state);
+    const real = snapshotOfCluster(this.#stepper.world, observed).filter(isComparable);
+    const model = snapshotOfModel(this.#stepper, state).filter(isComparable);
     return sameSnapshot(real, model)
       ? null
       : { onlyInCluster: without(real, model), onlyInModel: without(model, real) };
@@ -521,7 +554,7 @@ export class Replay {
   #podsOf({ spec }: ModelWorkload, observed: Observed): KubeObject[] {
     return observed.pods.filter((pod) => {
       const line = lineOfClusterPod(this.#stepper.world, observed, pod) ?? '';
-      const prefix = `pod ${spec.kind}/${spec.title}`;
+      const prefix = `pod ${realKind(spec)}/${spec.title}`;
       return line.startsWith(prefix) && /^(-\d+)? version /.test(line.slice(prefix.length));
     });
   }

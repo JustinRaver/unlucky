@@ -1,6 +1,6 @@
 import { scaledValue } from '../manifest/quantity.ts';
 import { type Codec, Phase, type State, Word } from './state.ts';
-import type { ModelBudget, World } from './world.ts';
+import { type ModelBudget, realKind, type World } from './world.ts';
 
 /** The status that the disruption controller writes. */
 export interface BudgetStatus {
@@ -33,9 +33,10 @@ export function budgetStatus(world: World, codec: Codec, state: State, budget: M
   if (maxUnavailable !== null || minAvailable?.percent) {
     expected = 0;
     for (const workload of world.workloads) {
-      if (owners[workload.index] === 0 || workload.spec.kind === 'Pod') continue;
-      // A DaemonSet has no scale, so the controller gives up and allows nothing.
-      if (workload.spec.kind === 'DaemonSet') {
+      if (owners[workload.index] === 0 || realKind(workload.spec) === 'Pod') continue;
+      // A DaemonSet has no scale and a deleted controller is not found, so the controller of budgets gives up and
+      // allows nothing.
+      if (workload.spec.kind === 'DaemonSet' || workload.spec.deletedKind) {
         return { currentHealthy, desiredHealthy: pods, disruptionsAllowed: 0 };
       }
       expected += state.head[codec.offset(workload) + Word.Replicas]!;

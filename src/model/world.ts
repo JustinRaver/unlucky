@@ -226,6 +226,9 @@ export function compileWorld(
       workload.spec.kind === 'StatefulSet' ||
       workload.spec.kind === 'DaemonSet' ||
       workload.spec.strategy === 'Recreate' ||
+      // As long as such a pod exists the controller of its budget finds no owner; see `budgetStatus`.
+      (workload.spec.deletedKind !== undefined &&
+        budgets.some((budget) => own.some((kind) => budget.kinds[kind] === 1))) ||
       rules.some((rule) =>
         [...rule.repelledBy, ...rule.attractedTo].some(({ matches: counted }) =>
           own.some((kind) => counted[kind] === 1),
@@ -292,9 +295,7 @@ function compileBefore(
   pools: Pool[],
 ): WorldBefore {
   const indexOf = ({ kind, namespace, name }: Workload) =>
-    workloads.findIndex(
-      (own) => (own.deletedKind ?? own.kind) === kind && own.namespace === namespace && own.name === name,
-    );
+    workloads.findIndex((own) => realKind(own) === kind && own.namespace === namespace && own.name === name);
   const known = old.workloads.filter((workload) => indexOf(workload) >= 0);
   const oldServices = services.map(
     (own) =>
@@ -358,6 +359,11 @@ export function countEach(values: Int16Array): number[] {
   const amounts: number[] = [];
   for (const value of values) amounts[value] = (amounts[value] ?? 0) + 1;
   return amounts;
+}
+
+/** The kind of the object that owns or owned the pods. */
+export function realKind({ kind, deletedKind }: Workload): Workload['kind'] {
+  return deletedKind ?? kind;
 }
 
 export function kindOf(workload: ModelWorkload, revision: number, ordinal = 0): number {

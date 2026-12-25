@@ -27,6 +27,8 @@ const MAX_STATES = 300_000;
 interface Candidate {
   seed: number;
   files: SourceFile[];
+  /** What runs before a change; empty without one. */
+  oldFiles: SourceFile[];
   finding: Finding;
   way: Way;
 }
@@ -46,8 +48,9 @@ function randomOptions(random: Random): Partial<ModelOptions> {
 /** One of the shortest ways of a random case, longer ones first, because short ones are much more frequent. */
 function search(seed: number): Candidate | null {
   const random = new Random(seed + 0x5eed);
-  const { file } = generateCase(seed);
-  const manifests = parseManifests([file]);
+  const { file, changed } = generateCase(seed);
+  const old = parseManifests([file]);
+  const manifests = changed ? { ...parseManifests([changed]), before: old } : old;
   const found: [Finding, Way][] = [];
   const options = { model: randomOptions(random), maxStates: MAX_STATES, placement: 'any' as const };
   check(manifests, manifests.nodes, options, {
@@ -58,10 +61,11 @@ function search(seed: number): Candidate | null {
   if (found.length === 0) return null;
   const most = Math.max(...found.map(([{ events }]) => events));
   const [finding, way] = random.pick(found.filter(([{ events }]) => events === most));
-  return { seed, files: [file], finding, way };
+  return { seed, files: [changed ?? file], oldFiles: changed ? [file] : [], finding, way };
 }
 
-const eventsOf = ({ trace }: Finding) => trace.steps.filter(({ event }) => event).map(({ step }) => step);
+const eventsOf = ({ trace }: Finding) =>
+  trace.steps.filter(({ event, step }) => event || step === 'apply').map(({ step }) => step);
 
 const amounts = new Map<string, number>();
 const notRepeatable: string[] = [];
@@ -83,13 +87,13 @@ async function work(): Promise<void> {
   }
 }
 
-async function replay({ seed: own, files, finding, way }: Candidate): Promise<void> {
+async function replay({ seed: own, files, oldFiles, finding, way }: Candidate): Promise<void> {
   const cluster = await KwokCluster.start(`unlucky-random-${process.pid}-${own}`, true);
   const events = eventsOf(finding);
   const lines: string[] = [];
   let outcome = '';
   try {
-    const result = await new Replay(cluster, way, files).run(({ text, same }) =>
+    const result = await new Replay(cluster, way, files, oldFiles).run(({ text, same }) =>
       lines.push(`    ${same === null ? ' ' : same ? '=' : '≠'}  ${text}`),
     );
     if (!result.reproduced) {

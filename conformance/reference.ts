@@ -1,4 +1,5 @@
 import { NodeFlag, Phase, type State, Word } from '../src/model/state.ts';
+import { apply as applyChange, translate } from '../src/model/change.ts';
 import type { Stepper } from '../src/model/stepper.ts';
 import { isExternal, Step } from '../src/model/steps.ts';
 import { readyEndpoints } from '../src/model/goals.ts';
@@ -189,6 +190,12 @@ export class Reference {
     }
   }
 
+  /** Goes on where the reference of the old manifests stands; the event `apply` comes next. */
+  follow({ stepper, possible }: Reference): void {
+    const { before } = this.stepper.world;
+    this.possible = possible.map((state) => translate(this.stepper, stepper, before!, state));
+  }
+
   apply(event: ClusterEvent): void {
     if (event.kind === 'node-back') this.#completeDeletions(event.nodes);
     this.possible = this.possible.flatMap((state) => this.#after(state, event));
@@ -225,6 +232,8 @@ export class Reference {
       return [next];
     };
     switch (event.kind) {
+      case 'apply':
+        return [applyChange(stepper, world.before!, state)];
       case 'drain':
         return change((next) => (next.head[flag + event.node]! |= NodeFlag.Cordoned | NodeFlag.Draining));
       case 'uncordon':

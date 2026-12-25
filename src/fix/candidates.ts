@@ -445,6 +445,12 @@ function termYaml(term: Omit<PodAffinityTerm, 'weight'>): object {
 }
 
 function selectorYaml(selector: SpreadConstraint['selector']): object {
+  if (
+    selector?.length &&
+    selector.every(({ operator, values }) => operator === 'In' && values.length === 1)
+  ) {
+    return { matchLabels: Object.fromEntries(selector.map(({ key, values }) => [key, values[0]])) };
+  }
   return {
     matchExpressions: (selector ?? []).map(({ key, operator, values }) => ({
       key,
@@ -457,7 +463,6 @@ function selectorYaml(selector: SpreadConstraint['selector']): object {
 function toYaml(constraint: SpreadConstraint): object {
   const { maxSkew, topologyKey, hard, selector, minDomains, honorAffinity, honorTaints, matchLabelKeys } =
     constraint;
-  const equal = selector?.every(({ operator, values }) => operator === 'In' && values.length === 1);
   return {
     maxSkew,
     topologyKey,
@@ -466,8 +471,6 @@ function toYaml(constraint: SpreadConstraint): object {
     ...(honorAffinity ? {} : { nodeAffinityPolicy: 'Ignore' }),
     ...(honorTaints ? { nodeTaintsPolicy: 'Honor' } : {}),
     ...(matchLabelKeys.length > 0 ? { matchLabelKeys } : {}),
-    labelSelector: equal
-      ? { matchLabels: Object.fromEntries(selector!.map(({ key, values }) => [key, values[0]])) }
-      : selectorYaml(selector),
+    labelSelector: selectorYaml(selector),
   };
 }

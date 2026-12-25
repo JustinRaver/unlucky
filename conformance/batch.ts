@@ -4,11 +4,14 @@
  */
 import { parentPort, workerData } from 'node:worker_threads';
 import { defaultNodes } from '../src/manifest/cluster.ts';
-import { parseManifests } from '../src/manifest/parse.ts';
+import { parseManifests, type SourceFile } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
 import type { State } from '../src/model/state.ts';
 import { compileWorld, type World } from '../src/model/world.ts';
+import { apply as applyChange } from '../src/model/change.ts';
+import { applyManifests } from '../src/replay/apply.ts';
+import { applyOver } from '../src/check/change.ts';
 import { ApiError, type KubeObject } from '../src/replay/api.ts';
 import { KwokCluster } from '../src/replay/cluster.ts';
 import { Driver, observe } from '../src/replay/driver.ts';
@@ -26,7 +29,7 @@ import { explainDifference, type Known } from './known.ts';
 import { endpointLine, Reference, sizeLine } from './reference.ts';
 
 /** After these a workload can have another size; an autoscaler goes back to the size from the manifest at a rollout. */
-const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout']);
+const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout', 'apply']);
 
 /**
  * The cases share a cluster, so a case can lose all of its nodes while others are still ready, and only without any
@@ -60,14 +63,18 @@ export interface CaseResult {
   /** Agrees also without races. */
   strict: boolean;
   known: Known | null;
+  /** What the case applies before its other events. */
+  change: 'none' | 'template' | 'other';
   report: string;
 }
 
 class Running {
   readonly case: Case;
-  readonly reference: Reference;
+  reference: Reference;
   /** The same with the assumptions of a normal search: controllers finish before anything else happens. */
-  readonly strict: Reference;
+  strict: Reference;
+  /** The references for the time after the change. */
+  readonly #next: { reference: Reference; strict: Reference } | null = null;
   strictHolds = true;
   /** The same before the last comparison. */
   strictHeld = true;
@@ -87,13 +94,18 @@ class Running {
   constructor(own: Case) {
     this.case = own;
     this.namespaces = new Set(own.namespaces);
-    const manifests = parseManifests([own.file]);
-    manifests.workloads.forEach((workload, index) => {
-      const sizes = own.events.flatMap((event) =>
-        event.kind === 'scale' && event.workload === index ? [event.replicas] : [],
-      );
-      workload.scaledTo = Math.max(0, ...sizes);
-    });
+    const parse = (file: SourceFile) => {
+      const manifests = parseManifests([file]);
+      manifests.workloads.forEach((workload, index) => {
+        const sizes = own.events.flatMap((event) =>
+          event.kind === 'scale' && event.workload === index ? [event.replicas] : [],
+        );
+        workload.scaledTo = Math.max(0, ...sizes);
+      });
+      return manifests;
+    };
+    const old = parse(own.file);
+    const manifests = own.changed ? applyOver(old, parse(own.changed)) : old;
     const rollouts = own.events.filter(({ kind }) => kind === 'rollout' || kind === 'bad-rollout').length;
     const make = (races: boolean) => {
       const options = {
@@ -105,10 +117,29 @@ class Running {
         races,
       };
       const nodes = [...manifests.nodes, OUTSIDER];
-      return new Reference(new Stepper(compileWorld(manifests, nodes, options)), MAX_MODEL_STATES, true);
+      const world = compileWorld(manifests, nodes, options);
+      const referenceTo = (one: World) => new Reference(new Stepper(one), MAX_MODEL_STATES, true);
+      return { now: referenceTo(world.before?.world ?? world), next: world.before && referenceTo(world) };
     };
-    this.reference = make(true);
-    this.strict = make(false);
+    const [reference, strict] = [make(true), make(false)];
+    this.reference = reference.now;
+    this.strict = strict.now;
+    if (reference.next && strict.next) this.#next = { reference: reference.next, strict: strict.next };
+  }
+
+  /** From now on the numbers of the new manifests count. */
+  beginChange(): void {
+    const { reference, strict } = this.#next!;
+    reference.follow(this.reference);
+    strict.follow(this.strict);
+    this.reference = reference;
+    this.strict = strict;
+  }
+
+  get change(): CaseResult['change'] {
+    if (!this.case.changed) return 'none';
+    const { workloads } = (this.#next ?? this).reference.stepper.world;
+    return workloads.some(({ spec }) => spec.oldTemplate) ? 'template' : 'other';
   }
 
   get world() {
@@ -380,6 +411,7 @@ async function applyEvent(
   event: ClusterEvent,
   last: Everything,
 ): Promise<void> {
+  if (event.kind === 'apply') running.beginChange();
   const { reference, strict, world } = running;
   const { api } = cluster;
   const nodeOf = (node: number) => world.nodes[node]!.name;
@@ -387,6 +419,18 @@ async function applyEvent(
     case 'drain':
       await driver.drain(nodeOf(event.node));
       break;
+    case 'apply': {
+      const { file, changed } = running.case;
+      const [state] = reference.possible;
+      const after = applyChange(reference.stepper, world.before!, state!);
+      await applyManifests(cluster, driver, reference.stepper, after, {
+        files: [changed!],
+        oldFiles: [file],
+        namespaces: running.namespaces,
+        gated: false,
+      });
+      break;
+    }
     case 'uncordon':
       await driver.uncordon(nodeOf(event.node));
       break;
@@ -428,7 +472,7 @@ async function applyEvent(
 }
 
 function resultOf(running: Running): CaseResult {
-  const { outcome, compared, late, strictHolds, known, report } = running;
+  const { outcome, compared, late, strictHolds, known, change, report } = running;
   const { seed } = running.case;
   return {
     seed,
@@ -437,6 +481,7 @@ function resultOf(running: Running): CaseResult {
     late,
     strict: strictHolds,
     known,
+    change,
     report,
   };
 }

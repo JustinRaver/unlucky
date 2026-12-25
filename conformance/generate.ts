@@ -1,7 +1,10 @@
 import type { SourceFile } from '../src/manifest/parse.ts';
+import { changeObjects } from './change.ts';
 import { type Json, type Made, makeWorkload } from './workload.ts';
 
 export type ClusterEvent =
+  /** Always the first one: somebody applies the changed manifests. */
+  | { kind: 'apply' }
   | { kind: 'rollout' | 'bad-rollout' | 'revert'; workload: number }
   | { kind: 'drain' | 'uncordon'; node: number }
   /** The failure and the return of a zone hit all of its nodes. */
@@ -13,10 +16,15 @@ export interface Case {
   seed: number;
   namespaces: string[];
   file: SourceFile;
+  /** The manifests that the event `apply` brings. */
+  changed: SourceFile | null;
   events: ClusterEvent[];
 }
 
 const EVENTS = 4;
+/** How many cases begin with a change of their manifests. */
+const CHANGE_SHARE = 0.35;
+const CHANGE_SALT = 0x0c4a9e5d;
 
 /** Mulberry32: small, fast and the same on every machine. */
 export class Random {
@@ -81,11 +89,24 @@ export function generateCase(seed: number): Case {
   const { namespace, tier } = workloads[0]!;
   if (random.chance(0.25)) objects.push(makeService(namespace, 'shared', { tier }));
   if (random.chance(0.1)) objects.push(makeBudget(random, namespace, 'shared', { tier }));
+  const events = makeEvents(random, workloads, nodes);
+  // With numbers of its own a change leaves the rest of the case as it is.
+  const other = new Random(seed ^ CHANGE_SALT);
+  const changed = other.chance(CHANGE_SHARE)
+    ? changeObjects(other, setting, workloads, objects, (made) =>
+        makeBudget(other, made.namespace, made.name, { app: made.name }),
+      )
+    : null;
+  const fileOf = (own: Json[]) => ({
+    name: `case-${seed}`,
+    text: JSON.stringify({ kind: 'List', items: [...nodes, ...own] }),
+  });
   return {
     seed,
     namespaces,
-    file: { name: `case-${seed}`, text: JSON.stringify({ kind: 'List', items: [...nodes, ...objects] }) },
-    events: makeEvents(random, workloads, nodes),
+    file: fileOf(objects),
+    changed: changed && fileOf(changed),
+    events: changed ? [{ kind: 'apply' }, ...events] : events,
   };
 }
 

@@ -2,6 +2,7 @@ import { asArray, asRecord, type Json, type JsonRecord } from '../manifest/acces
 import { readObjects, type SourceFile } from '../manifest/parse.ts';
 import type { Requirement } from '../manifest/selector.ts';
 import type { NodeSpec, PodTemplate } from '../manifest/types.ts';
+import type { ModelWorkload } from '../model/world.ts';
 import type { KubeObject } from './api.ts';
 import { GATE, HOLD_SECONDS, MARK } from './stages.ts';
 
@@ -35,12 +36,32 @@ const POD_FIELDS = [
 ];
 
 /** The objects of the manifests that matter to the model, ready for the API server of a kwok cluster. */
-export function clusterObjects(files: SourceFile[], { gated } = { gated: false }): KubeObject[] {
+export function clusterObjects(files: SourceFile[], { gated } = { gated: false }, version = 0): KubeObject[] {
   const objects = files.flatMap(readObjects).map(({ json }) => json);
   const prepared = APPLIED_KINDS.flatMap((kind) =>
     objects.filter((object) => object.kind === kind).map((object) => prepare(object, gated)),
   );
-  return [...prepared.flatMap(runtimeClass), ...prepared];
+  return [...prepared.flatMap((object) => runtimeClass(object, version)), ...prepared];
+}
+
+/** What an apply writes over a workload that exists; a new template is the version 1 of this workload. */
+export function changedSpec(
+  { spec, metadata }: KubeObject,
+  old: KubeObject,
+  { spec: workload }: ModelWorkload,
+  { files, replicas }: { files: SourceFile[]; replicas: number },
+): object {
+  const template = (workload.oldTemplate ? spec : old.spec)!.template as KubeObject;
+  const marks = workload.oldTemplate ? { [MARK.revision]: '1' } : null;
+  const isPaused = pausedDeployments(files).some(
+    (one) => one.metadata.name === metadata.name && one.metadata.namespace === metadata.namespace,
+  );
+  return {
+    ...spec,
+    ...(workload.kind === 'DaemonSet' ? {} : { replicas }),
+    ...(isPaused ? { paused: true } : {}),
+    template: marks ? { ...template, metadata: { ...template.metadata, annotations: marks } } : template,
+  };
 }
 
 /**
@@ -55,11 +76,12 @@ export function pausedDeployments(files: SourceFile[]): KubeObject[] {
 }
 
 /** The API server takes an overhead only together with a RuntimeClass that has the same one. */
-function runtimeClass({ kind, metadata, spec }: KubeObject): KubeObject[] {
+function runtimeClass({ kind, metadata, spec }: KubeObject, version: number): KubeObject[] {
   const template =
     kind === 'Pod' ? { spec } : (spec?.template as { spec?: Record<string, unknown> } | undefined);
   if (!template?.spec?.overhead) return [];
-  const name = `overhead-${[metadata.namespace ?? 'default', kind!.toLowerCase(), metadata.name].join('-')}`;
+  const parts = [metadata.namespace ?? 'default', kind!.toLowerCase(), metadata.name, `v${version}`];
+  const name = `overhead-${parts.join('-')}`;
   const { overhead } = template.spec;
   template.spec.runtimeClassName = name;
   return [

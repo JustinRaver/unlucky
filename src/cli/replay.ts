@@ -38,7 +38,10 @@ export async function replayAll(input: Input, options: SearchOptions): Promise<n
   return Promise.race([work, stopped]);
 }
 
-async function replayEach({ files, manifests, nodes }: Input, options: SearchOptions): Promise<number> {
+async function replayEach(
+  { files, oldFiles, manifests, nodes }: Input,
+  options: SearchOptions,
+): Promise<number> {
   const ways = new Map<Finding, Way>();
   const { findings } = check(manifests, nodes, options, {
     onFinding: (finding, way) => ways.set(finding, way),
@@ -66,7 +69,7 @@ async function replayEach({ files, manifests, nodes }: Input, options: SearchOpt
     }
     const cluster = await KwokCluster.start(`unlucky-replay-${process.pid}-${index}`, true);
     try {
-      const result = await new Replay(cluster, way, files).run(({ text, same }) =>
+      const result = await new Replay(cluster, way, files, oldFiles).run(({ text, same }) =>
         print(`  ${same === null ? ' ' : same ? '=' : '≠'}  ${text}`),
       );
       if (result.reproduced) {

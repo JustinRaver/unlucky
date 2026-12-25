@@ -1,193 +1,114 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseAllDocuments, stringify } from 'yaml';
-import { Random } from '../conformance/generate.ts';
-import { applyPatch } from '../src/fix/apply.ts';
-import { InputError } from '../src/manifest/errors.ts';
+import { generateCase } from '../conformance/generate.ts';
+import { Reference } from '../conformance/reference.ts';
+import { applyOver } from '../src/check/change.ts';
+import { defaultNodes } from '../src/manifest/cluster.ts';
+import { parseManifests } from '../src/manifest/parse.ts';
+import { DEFAULT_OPTIONS } from '../src/model/options.ts';
+import { Stepper } from '../src/model/stepper.ts';
+import { compileWorld, type World } from '../src/model/world.ts';
+import type { KubeObject } from '../src/replay/api.ts';
+import { changedSpec, clusterObjects } from '../src/replay/objects.ts';
+import { lineOfClusterPod } from '../src/replay/snapshot.ts';
+import { MARK } from '../src/replay/stages.ts';
+import { budget, type Json, manifests, requests, service, workload } from './build.ts';
 
-const deployment = (spec: string) => `kind: Deployment\nmetadata: { name: web }\n${spec}`;
-const patchOf = (spec: object) => stringify({ kind: 'Deployment', metadata: { name: 'web' }, spec });
+const nodes = defaultNodes(3, 3);
+const worldOf = (old: Json[], wanted: Json[]) =>
+  compileWorld(applyOver(manifests(...old), manifests(...wanted)), nodes, { ...DEFAULT_OPTIONS, budget: 0 });
+const fileOf = (...items: Json[]) => ({ name: 'test', text: JSON.stringify({ kind: 'List', items }) });
 
-const CASES: { title: string; before: string; change: object; after: string }[] = [
-  {
-    title: 'a new field stands where the alphabet puts it, above the comment of the next one',
-    before: 'spec: # what we want\n  # by label\n  selector: {}\n  template:\n    spec: {}\n# the end\n',
-    change: { replicas: 3, strategy: { type: 'Recreate' } },
-    after:
-      'spec: # what we want\n  replicas: 3\n  # by label\n  selector: {}\n  strategy:\n    type: Recreate\n' +
-      '  template:\n    spec: {}\n# the end\n',
-  },
-  {
-    title: 'a changed value keeps the comment beside it',
-    before: 'spec:\n  replicas:   1   # one is enough\n  paused: false\n',
-    change: { replicas: 3 },
-    after: 'spec:\n  replicas: 3   # one is enough\n  paused: false\n',
-  },
-  {
-    title: 'a list goes with its comments, and its neighbours stay',
-    before: 'spec:\n  a:\n  - x # old\n  - y # old\n  # about b\n  b: 1\n  c:\n  - z\n',
-    change: { a: ['n'] },
-    after: 'spec:\n  a:\n  - n\n  # about b\n  b: 1\n  c:\n  - z\n',
-  },
-  {
-    title: 'a deleted field takes its lines away',
-    before: 'spec:\n  a: |\n    text\n  b:\n    c: 1 # one\n  d: 2\n',
-    change: { a: null, b: null, unknown: null },
-    after: 'spec:\n  d: 2\n',
-  },
-  {
-    title: 'the last field makes room for another one',
-    before: 'spec:\n  strategy:\n    rollingUpdate:\n      maxSurge: 0\n',
-    change: { strategy: { rollingUpdate: null, type: 'Recreate' } },
-    after: 'spec:\n  strategy:\n    type: Recreate\n',
-  },
-  {
-    title: 'four spaces stay four spaces',
-    before: 'spec:\n    template:\n        spec:\n            containers:\n                - name: a\n',
-    change: { template: { spec: { affinity: { podAffinity: { x: [1] } } } } },
-    after:
-      'spec:\n    template:\n        spec:\n            affinity:\n                podAffinity:\n' +
-      '                    x:\n                        - 1\n            containers:\n                - name: a\n',
-  },
-  {
-    title: 'a map in braces stays in braces',
-    before: 'spec: {a: 1, b: {c: 2}, d: 3} # short\n',
-    change: { a: null, b: { e: [4] }, d: null, f: { g: 5 } },
-    after: 'spec: {b: {c: 2, e: [4]}, f: {g: 5}} # short\n',
-  },
-  {
-    title: 'empty braces get a field',
-    before: 'spec: { a: { b: 1 }, c: {} }\n',
-    change: { a: { b: null, d: 2 }, c: { e: 3 } },
-    after: 'spec: { a: { d: 2 }, c: { e: 3 } }\n',
-  },
-  {
-    title: 'an empty value gets one',
-    before: 'spec:\n  strategy: # later\n  replicas:\n',
-    change: { strategy: { type: 'Recreate' }, replicas: 2 },
-    after: 'spec:\n  strategy:\n    type: Recreate # later\n  replicas: 2\n',
-  },
-];
-
-for (const { title, before, change, after } of CASES) {
-  test(title, () => {
-    assert.equal(applyPatch(deployment(before), patchOf(change)), deployment(after));
-    const windows = (text: string) => text.replaceAll('\n', '\r\n');
-    assert.equal(applyPatch(windows(deployment(before)), patchOf(change)), windows(deployment(after)));
-  });
+/** The comparison right after the apply, when no controller has looked at it. */
+function followed(world: World): Reference {
+  const before = new Reference(new Stepper(world.before!.world), 10_000);
+  before.settle();
+  const after = new Reference(new Stepper(world), 10_000);
+  after.follow(before);
+  after.apply({ kind: 'apply' });
+  return after;
 }
 
-test('one object of a list in JSON changes in the style of JSON', () => {
-  const list = {
-    kind: 'List',
-    items: [
-      { kind: 'Deployment', metadata: { name: 'other' }, spec: { replicas: 1 } },
-      { kind: 'Deployment', metadata: { name: 'web' }, spec: { replicas: 1, paused: true, selector: {} } },
-    ],
+test('what an apply writes has the mark of the new version, the size and the pause', () => {
+  const old = workload('web', { replicas: 2 }, requests('1'));
+  const wanted = workload('web', { replicas: 3, paused: true }, requests('2'));
+  const [running] = clusterObjects([fileOf(old)]);
+  const [object] = clusterObjects([fileOf(wanted)]);
+  const [own] = worldOf([old], [wanted]).workloads;
+  const spec = changedSpec(object!, running!, own!, { files: [fileOf(wanted)], replicas: 3 }) as Json;
+  // A mark without a value would still be there, and a pod with the mark for a broken version never gets ready.
+  assert.deepEqual((spec.template as KubeObject).metadata.annotations, { [MARK.revision]: '1' });
+  assert.deepEqual([spec.replicas, spec.paused], [3, true]);
+
+  const [same] = worldOf([old], [old]).workloads;
+  const unchanged = changedSpec(running!, running!, same!, { files: [fileOf(old)], replicas: 2 }) as Json;
+  assert.deepEqual(unchanged.template, running!.spec!.template);
+});
+
+test('a pod of a deleted Deployment is known although its ReplicaSet is gone', () => {
+  const api = workload('api', { replicas: 1 });
+  const world = worldOf([workload('web', { replicas: 1 }), api], [api]);
+  const pod: KubeObject = {
+    metadata: {
+      name: 'web-5c667b6858-lb7g2',
+      namespace: 'default',
+      ownerReferences: [{ kind: 'ReplicaSet', name: 'web-5c667b6858', uid: '1', controller: true }],
+    },
+    spec: { nodeName: 'node-a' },
   };
-  const change = { replicas: 3, paused: null, strategy: { type: 'Recreate' } };
-  const changed = applyPatch(JSON.stringify(list, null, 2), patchOf(change));
-  Object.assign(list.items[1]!.spec, { replicas: 3, strategy: { type: 'Recreate' } });
-  delete list.items[1]!.spec.paused;
-  assert.deepEqual(JSON.parse(changed), list);
-  assert.match(changed, /"replicas": 3,\n {8}"selector": \{\},\n {8}"strategy": \{"type":"Recreate"\}\n/);
+  const seen = { pods: [pod], replicaSets: [], scaled: [], budgets: [] };
+  assert.equal(lineOfClusterPod(world, seen, pod), 'pod Deployment/web version 0 on node-a starting');
 });
 
-test('one object of a list in YAML changes in its place', () => {
-  const before = `kind: List
-items:
-- kind: Deployment
-  metadata: { name: other }
-  spec:
-    replicas: 1
-- kind: Deployment
-  metadata: { name: web }
-  spec:
-    replicas: 1
-`;
-  const after = before.replace(/1\n$/, '3\n');
-  assert.equal(applyPatch(before, patchOf({ replicas: 3 })), after);
+test('a budget over pods whose controller is deleted allows nothing', () => {
+  // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/disruption/disruption.go getExpectedScale
+  const ofTeam = (name: string) => {
+    const object = workload(name, { replicas: 2 }) as { spec: { template: { metadata: Json } } };
+    object.spec.template.metadata = { labels: { app: name, team: 'a' } };
+    return object as unknown as Json;
+  };
+  const shared: Json = {
+    kind: 'PodDisruptionBudget',
+    metadata: { name: 'team' },
+    spec: { maxUnavailable: 1, selector: { matchLabels: { team: 'a' } } },
+  };
+  const after = followed(worldOf([ofTeam('web'), ofTeam('api'), shared], [ofTeam('web'), shared]));
+  const allows = (amount: number) =>
+    after.possible.every((state) =>
+      after.snapshot(state).includes(`PodDisruptionBudget/team allows ${amount}`),
+    );
+  assert.ok(allows(0));
+  after.settle();
+  assert.ok(allows(1), 'it counts again when the deleted pods are gone');
 });
 
-test('fields that come from an anchor are written out', () => {
-  const before = `kind: Deployment
-metadata: { name: base }
-spec: &base
-  replicas: 1
-  template: { a: 1, b: 2 }
----
-kind: Deployment
-metadata: { name: web }
-spec:
-  <<: &own { replicas: 1, template: { a: 1, b: 2 } }
-  strategy: *own
-`.replace('strategy: *own', 'paused: true');
-  const changed = applyPatch(before, patchOf({ replicas: null, template: { a: 3 } }));
-  const [base, web] = parseAllDocuments(changed, { merge: true }).map((document) => document.toJS());
-  assert.deepEqual(base.spec, { replicas: 1, template: { a: 1, b: 2 } });
-  assert.deepEqual(web.spec, { replicas: null, template: { a: 3, b: 2 }, paused: true });
-});
-
-test('a change that would also change another field is refused', () => {
-  const before = `kind: Deployment
-metadata: { name: web }
-spec:
-  strategy: &same { a: 1 }
-  template: *same
-`;
-  assert.throws(() => applyPatch(before, patchOf({ strategy: { a: 2 } })), InputError);
-});
-
-test('any layout: the patch is in the text, and no other line changes', () => {
-  for (let seed = 1; seed <= 300; seed++) checkRandomLayout(new Random(seed), seed);
-});
-
-const KEYS = ['a', 'b', 'c', 'd', 'e', 'f'];
-
-function randomValue(random: Random, depth: number): unknown {
-  const kind = random.int(0, depth > 0 ? 4 : 2);
-  if (kind === 3) return randomFields(random, depth - 1);
-  if (kind === 4) return Array.from({ length: random.int(0, 3) }, () => randomValue(random, depth - 1));
-  return random.pick([1, 'x', '25%', 'two words', '', true, '- no: list', 'line\nline\n']);
-}
-
-function randomFields(random: Random, depth: number): Record<string, unknown> {
-  const keys = KEYS.filter(() => random.chance(0.5));
-  return Object.fromEntries(keys.map((key) => [key, randomValue(random, depth)]));
-}
-
-/** Changes some fields of an object, deletes some and adds some. */
-function randomChange(random: Random, old: Record<string, unknown>, depth: number): Record<string, unknown> {
-  const change: Record<string, unknown> = {};
-  for (const key of KEYS.filter(() => random.chance(0.4))) {
-    const value = old[key];
-    const isMap = typeof value === 'object' && value !== null && !Array.isArray(value);
-    if (random.chance(0.25)) change[key] = null;
-    else if (isMap) change[key] = randomChange(random, value as Record<string, unknown>, depth - 1);
-    else change[key] = randomValue(random, depth);
+test('the comparison follows a change of the template and the size', () => {
+  const shared = [service('web'), budget('web', { minAvailable: 1 })];
+  const old = [workload('web', { replicas: 2 }, requests('1')), ...shared];
+  const after = followed(worldOf(old, [workload('web', { replicas: 3 }, requests('2')), ...shared]));
+  after.settle();
+  assert.ok(after.possible.length > 0);
+  for (const state of after.possible) {
+    const lines = after.snapshot(state);
+    assert.equal(lines.filter((line) => /version 1 on \S+ ready$/.test(line)).length, 3, lines.join('\n'));
+    assert.ok(!lines.some((line) => line.includes('version 0')));
   }
-  return change;
-}
+});
 
-/** `applyPatch` compares the content itself and throws, so this looks at the comments and the other objects. */
-function checkRandomLayout(random: Random, seed: number): void {
-  const spec = randomFields(random, 3);
-  const layout = {
-    indent: random.pick([2, 4]),
-    indentSeq: random.chance(0.5),
-    flowCollectionPadding: random.chance(0.5),
-    collectionStyle: random.pick(['any', 'any', 'flow'] as const),
-    lineWidth: 0,
-  };
-  const other = stringify({ kind: 'Service', metadata: { name: 'web' }, spec }, layout);
-  const own = stringify({ kind: 'Deployment', metadata: { name: 'web' }, spec }, layout).replace(
-    /^( *)(\w+:)$/gm,
-    (line, space: string) => (random.chance(0.3) ? `${line} # beside\n${space}` : line),
-  );
-  const text = `# first\n${other}---\n${own}---\n${other}# last\n`;
-  const change = randomChange(random, spec, 2);
-  const changed = applyPatch(text, patchOf(change));
-  assert.ok(changed.startsWith(`# first\n${other}---\n`), `seed ${seed}`);
-  assert.ok(changed.endsWith(`---\n${other}# last\n`), `seed ${seed}`);
-  if (Object.keys(change).length === 0) assert.equal(changed, text, `seed ${seed}`);
-}
+test('random changes are the same for the same seed, and the API server takes all of them', () => {
+  const amounts = { none: 0, other: 0, template: 0 };
+  for (let seed = 1; seed <= 300; seed++) {
+    const own = generateCase(seed);
+    assert.deepEqual(generateCase(seed), own);
+    assert.equal(own.changed !== null, own.events[0]!.kind === 'apply');
+    if (!own.changed) {
+      amounts.none++;
+      continue;
+    }
+    // It throws for a change that Kubernetes refuses, and has a note for one that is not modelled.
+    const change = applyOver(parseManifests([own.file]), parseManifests([own.changed]));
+    assert.deepEqual(change.notes, []);
+    amounts[change.workloads.some(({ oldTemplate }) => oldTemplate) ? 'template' : 'other']++;
+  }
+  assert.ok(amounts.template > 30 && amounts.other > 5 && amounts.none > 150, JSON.stringify(amounts));
+});
