@@ -41,9 +41,16 @@ function findOrder(stepper: Stepper, target: State, byOrdinal: boolean): number[
     if (node.unschedulable) state.head[codec.layout.node + index] = NodeFlag.Cordoned;
   });
   const all = Array.from(target.pods.subarray(0, target.count)).sort((a, b) => a - b);
+  const order: number[] = [];
   const ordinalOf = (pod: number) => world.kinds[codec.kind(pod)]!.ordinal;
   const isNext = (pod: number, rest: number[]) => {
     const workload = stepper.workloadOf(pod);
+    const before = order.at(-1);
+    // They all come to their node together, with their workload.
+    if (before !== undefined && isBoundAtBirth(stepper, before) && stepper.workloadOf(before) !== workload) {
+      const others = stepper.workloadOf(before);
+      if (rest.some((other) => stepper.workloadOf(other) === others)) return false;
+    }
     const isOrdered = byOrdinal && workload.spec.kind === 'StatefulSet' && !workload.spec.parallel;
     return (
       !isOrdered ||
@@ -56,7 +63,6 @@ function findOrder(stepper: Stepper, target: State, byOrdinal: boolean): number[
     return scheduler.refusal(state, codec.node(pod)) === Refusal.None;
   };
   const failed = new Set<string>();
-  const order: number[] = [];
   const placeRest = (rest: number[]): boolean => {
     if (rest.length === 0) return true;
     if (failed.has(rest.join())) return false;

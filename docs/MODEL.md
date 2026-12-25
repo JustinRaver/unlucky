@@ -166,10 +166,12 @@ autoscaler itself. At each point where the controllers are at rest it compares t
 the ready endpoints, or opens every gate and checks that the drain or the rollout is still stuck.
 
 It cannot force the order of two controllers that act at the same moment, a budget that is out of date (`--races`),
-a tie between victims of a preemption, which the scheduler breaks by start time, or which pods a quota lets in when
-it has no room for all of them at the start. It cannot choose either which pod a rollout
-of a DaemonSet takes first, because the controller goes through them in random order. In these two cases it says so and
-does not count it as a difference.
+or a tie between victims of a preemption, which the scheduler breaks by start time. In three more cases it says that it
+cannot repeat the story, and does not count that as a difference:
+
+- a quota has no room for all pods at the start, and the controllers let in others than in the story;
+- a rollout of a DaemonSet takes its pods in random order, and it took others than in the story;
+- a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 
 `node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
 the real control plane. @@REPLAY@@

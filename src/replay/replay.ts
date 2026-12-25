@@ -32,6 +32,8 @@ class MissingPod extends Error {}
 
 const RANDOM_PODS =
   'a rollout of a DaemonSet takes its pods in random order, and here it took others than in this story';
+const DELETED_NODE =
+  'pods with this nodeName belong to a deleted node, so the controllers create and delete them for ever';
 const QUOTA_RACE =
   'a quota has no room for all pods at the start, and the controllers let in others than in this story';
 
@@ -142,6 +144,7 @@ export class Replay {
     const order = placementOrder(this.#stepper, state);
     const byOrdinal = isByOrdinal(this.#stepper, order);
     const adopting: KubeObject[] = [];
+    const later = new Map<ModelWorkload, KubeObject>();
     const own = new Set(world.workloads.map(({ spec }) => `${spec.kind}/${spec.namespace}/${spec.name}`));
     for (const object of objects) {
       const namespace = object.metadata.namespace ?? 'default';
@@ -170,11 +173,18 @@ export class Replay {
         adopting.push(structuredClone(object));
         object.spec!.podManagementPolicy = 'Parallel';
       }
-      await api.create(object, namespace);
+      if (workload) later.set(workload, object);
+      else await api.create(object, namespace);
     }
     if (own.size === 0) return;
     // A StatefulSet creates a pod only when the one before is ready, so place and start one after the other.
+    // A pod with `nodeName` is there as soon as its workload is, so each workload comes when its first pod is next.
+    const createWorkload = async (workload: ModelWorkload) => {
+      const object = later.get(workload);
+      if (later.delete(workload)) await api.create(object!, workload.spec.namespace);
+    };
     for (const pod of order) {
+      await createWorkload(this.#stepper.workloadOf(pod));
       const target = this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet' ? codec.node(pod) : -1;
       const waiting = codec.pack(codec.kind(pod), target, Phase.Unscheduled);
       if (!isBoundAtBirth(this.#stepper, pod)) await this.#place(waiting, codec.node(pod));
@@ -182,6 +192,7 @@ export class Replay {
       if (this.#stepper.workloadOf(pod).spec.minReadySeconds > 0)
         await this.#age(codec.withPhase(pod, Phase.Ready));
     }
+    for (const workload of [...later.keys()]) await createWorkload(workload);
     await this.#driver.untilQuiet();
     for (const set of adopting) await this.#adopt(set);
     await this.#driver.untilQuiet();
@@ -190,6 +201,13 @@ export class Replay {
         this.#namespaces.has(namespace),
       ),
     );
+  }
+
+  /** The garbage collector of pods deletes what is on a node that does not exist, and the owner replaces it. */
+  #isLoop(drained: number): boolean {
+    const { nodes, workloads, options } = this.#stepper.world;
+    const name = nodes[drained]!.name;
+    return options.drainedNodes === 'leave' && workloads.some(({ spec }) => spec.template.nodeName === name);
   }
 
   /** Puts a StatefulSet with the wanted policy in the place of a parallel one; it takes over the pods. */
@@ -244,6 +262,7 @@ export class Replay {
       case Step.Drain:
         return this.#driver.drain(nodeName(subject));
       case Step.DrainDone:
+        if (this.#isLoop(subject)) throw new OtherChoice(DELETED_NODE);
         return this.#driver.completeDrain(nodeName(subject), world.options.drainedNodes);
       case Step.NodeFailure:
       case Step.ZoneFailure: {

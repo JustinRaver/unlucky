@@ -131,8 +131,11 @@ export class Driver {
     const end = Date.now() + this.#limitMs;
     let reason = '';
     while (Date.now() < end) {
-      const before = await this.#cluster.activity();
+      const { open, total, scheduler } = await this.#cluster.activity();
       const everything = await this.read();
+      // Without any node no plugin says why a pod does not fit, so the scheduler tries it again and again.
+      const hasNodes = everything.nodes.length > 0;
+      const waiting = open + (hasNodes ? scheduler.open : 0);
       const lost = lostNodes(everything, this.#silent);
       if (lost.length > 0) {
         throw new Error(
@@ -141,13 +144,14 @@ export class Driver {
       }
       if (this.#gated) await this.#expireOnDeadNodes(everything.pods);
       const problem =
-        before.open > 0
-          ? `${before.open} items in the queues`
+        waiting > 0
+          ? `${waiting} items in the queues`
           : unfinishedWork(everything, { silentNodes: this.#silent, gated: this.#gated });
       if (problem === null) {
         await delay(QUIET_MS);
         const after = await this.#cluster.activity();
-        if (after.open === 0 && after.total === before.total) return everything;
+        const isSame = after.scheduler.open === 0 && after.scheduler.total === scheduler.total;
+        if (after.open === 0 && after.total === total && (isSame || !hasNodes)) return everything;
         reason = 'the controllers keep working';
       } else {
         reason = problem;

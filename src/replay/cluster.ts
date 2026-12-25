@@ -37,10 +37,12 @@ const QUEUES = new Set([
 ]);
 
 export interface Activity {
-  /** Items in the queues or in work. */
+  /** Items in the queues of the controllers or in work. */
   open: number;
   /** Grows with every piece of work, so an equal value means that nothing happened in between. */
   total: number;
+  /** The same two numbers for the scheduler, which counts pods. */
+  scheduler: { open: number; total: number };
   /** The part of `total` that each queue has. */
   added: ReadonlyMap<string, number>;
 }
@@ -148,14 +150,15 @@ export class KwokCluster {
         added.set(labels.name!, value);
       }
     }
+    const pods = { open: 0, total: 0 };
     for (const { name, labels, value } of scheduler) {
       const isActive = labels.queue === 'active' || labels.queue === 'backoff';
-      if (name === 'scheduler_pending_pods' && isActive) open += value;
+      if (name === 'scheduler_pending_pods' && isActive) pods.open += value;
       if (name === 'scheduler_queue_incoming_pods_total' || name === 'scheduler_schedule_attempts_total') {
-        total += value;
+        pods.total += value;
       }
     }
-    return { open, total, added };
+    return { open, total, scheduler: pods, added };
   }
 
   /** How often the scheduler looked again at pods for which no event had given it a reason to. */

@@ -126,6 +126,6 @@ for (const line of notRepeatable) console.log(line);
 const list = [...amounts].map(([name, amount]) => `${amount} ${name}`).join(', ');
 console.log(
   `Kubernetes ${KUBERNETES_VERSION}: ${reproduced} of ${replayed} random findings reproduced ` +
-    `(seeds ${first} to ${seed - 1}): ${list}\n${notRepeatable.length} more went another way by chance`,
+    `(seeds ${first} to ${seed - 1}): ${list}\n${notRepeatable.length} more that the replay cannot repeat`,
 );
 process.exitCode = reproduced < replayed ? 1 : 0;
