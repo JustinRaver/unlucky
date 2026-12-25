@@ -167,7 +167,9 @@ the ready endpoints, or opens every gate and checks that the drain or the rollou
 
 It cannot force the order of two controllers that act at the same moment, a budget that is out of date (`--races`),
 a tie between victims of a preemption, which the scheduler breaks by start time, or which pods a quota lets in when
-it has no room for all of them at the start. In the last case it says so and does not count as a difference.
+it has no room for all of them at the start. It cannot choose either which pod a rollout
+of a DaemonSet takes first, because the controller goes through them in random order. In these two cases it says so and
+does not count it as a difference.
 
 `node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
 the real control plane. @@REPLAY@@

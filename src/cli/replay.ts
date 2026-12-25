@@ -2,7 +2,7 @@ import type { SearchOptions } from '../check/options.ts';
 import type { Way } from '../check/ways.ts';
 import { InputError } from '../manifest/errors.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../replay/cluster.ts';
-import { OtherStart, Replay } from '../replay/replay.ts';
+import { OtherChoice, Replay } from '../replay/replay.ts';
 import { check } from '../report/build.ts';
 import { headline } from '../report/text.ts';
 import type { Finding } from '../report/types.ts';
@@ -79,7 +79,7 @@ async function replayEach({ files, manifests, nodes }: Input, options: SearchOpt
       for (const line of result.difference?.onlyInModel ?? []) print(`    only in the model:   ${line}`);
       print('');
     } catch (error) {
-      if (!(error instanceof OtherStart)) throw error;
+      if (!(error instanceof OtherChoice)) throw error;
       print(`  Not replayed: ${error.message}.\n`);
     } finally {
       await cluster.stop();

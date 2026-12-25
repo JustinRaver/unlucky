@@ -98,7 +98,7 @@ export class Driver {
     const wanted = new Map<string, number>();
     const { added } = await this.#cluster.activity();
     for (const { kind } of owners) {
-      const queue = kind!.toLowerCase();
+      const queue = kind === 'PodDisruptionBudget' ? 'disruption' : kind!.toLowerCase();
       wanted.set(queue, (wanted.get(queue) ?? added.get(queue) ?? 0) + 1);
     }
     const end = Date.now() + this.#limitMs;
@@ -113,6 +113,13 @@ export class Driver {
       if (Date.now() > end)
         throw new Error(`the controllers did not notice an update in ${this.#limitMs / 1000} s`);
     }
+  }
+
+  /** The controller of budgets does not watch sizes; any change makes it count again, as the next one of a pod would. */
+  async touchBudgets(namespace: string): Promise<void> {
+    await this.untilQuiet();
+    const budgets = await this.#cluster.api.list('PodDisruptionBudget', namespace);
+    await this.#touchAll(budgets);
   }
 
   async #touch({ kind, metadata }: KubeObject): Promise<void> {
@@ -301,6 +308,18 @@ export class Driver {
     );
     const patch = { spec: { taints } };
     await api.request('PATCH', api.path('Node', '', node), patch, 'application/merge-patch+json');
+  }
+
+  /**
+   * Machines that fail together are noticed in the same pass of the node controller. From then on the replay says when
+   * the wait of a pod on them is over, also when the pod asks for a short one.
+   */
+  async silenceAll(nodes: string[]): Promise<void> {
+    if (nodes.length === 0) return;
+    const { pods } = await this.untilQuiet();
+    const waiting = nodes.flatMap((node) => podsOn(node, pods));
+    await Promise.all(waiting.map((pod) => this.tolerateFor(pod, HOLD_SECONDS)));
+    await Promise.all(nodes.map((node) => this.silence(node)));
   }
 
   async bringBack(node: string, pods: KubeObject[]): Promise<void> {

@@ -8,7 +8,7 @@ import type { Way } from '../src/check/ways.ts';
 import { parseManifests, type SourceFile } from '../src/manifest/parse.ts';
 import { DEFAULT_OPTIONS, EVENT_KINDS, type EventKind, type ModelOptions } from '../src/model/options.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../src/replay/cluster.ts';
-import { OtherStart, Replay } from '../src/replay/replay.ts';
+import { OtherChoice, Replay } from '../src/replay/replay.ts';
 import { check } from '../src/report/build.ts';
 import { headline } from '../src/report/text.ts';
 import type { Finding } from '../src/report/types.ts';
@@ -64,7 +64,7 @@ function search(seed: number): Candidate | null {
 const eventsOf = ({ trace }: Finding) => trace.steps.filter(({ event }) => event).map(({ step }) => step);
 
 const amounts = new Map<string, number>();
-const otherStarts: number[] = [];
+const notRepeatable: string[] = [];
 let replayed = 0;
 let reproduced = 0;
 let seed = Number(values.case ?? values.from);
@@ -101,8 +101,8 @@ async function replay({ seed: own, files, finding, way }: Candidate): Promise<vo
       ].join('\n');
     }
   } catch (error) {
-    if (error instanceof OtherStart) {
-      otherStarts.push(own);
+    if (error instanceof OtherChoice) {
+      notRepeatable.push(`seed ${own}: ${error.message}`);
       return;
     }
     outcome = (error as Error).message;
@@ -122,10 +122,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 await KwokCluster.prepare();
 const first = seed;
 await Promise.all(Array.from({ length: Math.min(Number(values.clusters), wanted) }, work));
+for (const line of notRepeatable) console.log(line);
 const list = [...amounts].map(([name, amount]) => `${amount} ${name}`).join(', ');
 console.log(
   `Kubernetes ${KUBERNETES_VERSION}: ${reproduced} of ${replayed} random findings reproduced ` +
-    `(seeds ${first} to ${seed - 1}; ${otherStarts.length} not repeatable, because a quota let in other pods ` +
-    `at the start${otherStarts.length > 0 ? `: ${otherStarts.join(', ')}` : ''}): ${list}`,
+    `(seeds ${first} to ${seed - 1}): ${list}\n${notRepeatable.length} more went another way by chance`,
 );
 process.exitCode = reproduced < replayed ? 1 : 0;

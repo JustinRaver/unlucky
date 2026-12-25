@@ -12,6 +12,7 @@ import type { KwokCluster } from './cluster.ts';
 import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
 import { isBoundAtBirth, isByOrdinal, placementOrder } from './order.ts';
+import { isAged, Release } from './release.ts';
 import {
   isPodReady,
   lineOfClusterPod,
@@ -21,14 +22,16 @@ import {
   snapshotOfCluster,
   snapshotOfModel,
 } from './snapshot.ts';
-import { GATE, HOLD_SECONDS, MARK } from './stages.ts';
+import { GATE, MARK } from './stages.ts';
 import { endpointsOf, type Everything } from './unfinished.ts';
 
-/** The control plane decided something at the start that the replay cannot steer, so there is no story to repeat. */
-export class OtherStart extends Error {}
+/** A real controller decided something by chance that the replay cannot steer, so the story cannot be repeated. */
+export class OtherChoice extends Error {}
 
 class MissingPod extends Error {}
 
+const RANDOM_PODS =
+  'a rollout of a DaemonSet takes its pods in random order, and here it took others than in this story';
 const QUOTA_RACE =
   'a quota has no room for all pods at the start, and the controllers let in others than in this story';
 
@@ -77,10 +80,10 @@ export class Replay {
 
     const isShort = this.#isQuotaShort(trace.start);
     await this.#start(trace.start).catch((error: unknown) => {
-      throw isShort && error instanceof MissingPod ? new OtherStart(QUOTA_RACE) : error;
+      throw isShort && error instanceof MissingPod ? new OtherChoice(QUOTA_RACE) : error;
     });
     difference = (await this.#compare(trace.start)) ?? (await this.#compareReady(trace.start));
-    if (isShort && difference) throw new OtherStart(QUOTA_RACE);
+    if (isShort && difference) throw new OtherChoice(QUOTA_RACE);
     report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
     let before = trace.start;
     for (let index = 0; index < trace.steps.length && !difference; index++) {
@@ -89,6 +92,9 @@ export class Replay {
       await this.#act(before, step);
       const isAtRest = this.#isAtRest(step.after);
       if (isAtRest) difference = await this.#compare(step.after);
+      if (difference && isOtherDaemonPod(difference, trace.steps.slice(0, index + 1))) {
+        throw new OtherChoice(RANDOM_PODS);
+      }
       report({ text: narrator.tell(before, step).text, same: isAtRest ? difference === null : null });
       before = step.after;
     }
@@ -125,17 +131,19 @@ export class Replay {
     const { world, codec } = this.#stepper;
     for (const node of world.nodes) await api.create(clusterNode(node, world.resourceNames));
     await this.#driver.untilQuiet();
+    const objects = clusterObjects(this.#files, { gated: true });
     const existing = new Set((await api.list('Namespace')).map(({ metadata }) => metadata.name));
     for (const name of this.#namespaces) {
       if (existing.has(name)) continue;
-      await api.create({ apiVersion: 'v1', kind: 'Namespace', metadata: { name } });
+      const own = objects.find(({ kind, metadata }) => kind === 'Namespace' && metadata.name === name);
+      await api.create(own ?? { apiVersion: 'v1', kind: 'Namespace', metadata: { name } });
     }
     await this.#untilServiceAccounts();
     const order = placementOrder(this.#stepper, state);
     const byOrdinal = isByOrdinal(this.#stepper, order);
     const adopting: KubeObject[] = [];
     const own = new Set(world.workloads.map(({ spec }) => `${spec.kind}/${spec.namespace}/${spec.name}`));
-    for (const object of clusterObjects(this.#files, { gated: true })) {
+    for (const object of objects) {
       const namespace = object.metadata.namespace ?? 'default';
       if (object.kind === 'Namespace' || object.kind === 'Node') continue;
       // The replay sets the size itself where the autoscaler would do it at a time of its own.
@@ -231,7 +239,7 @@ export class Replay {
       case Step.AutoscalerRestores: {
         const { spec } = world.workloads[subject]!;
         await api.patch(spec.kind, spec.namespace, spec.name, { spec: { replicas: detail } });
-        return;
+        return this.#driver.touchBudgets(spec.namespace);
       }
       case Step.Drain:
         return this.#driver.drain(nodeName(subject));
@@ -244,11 +252,7 @@ export class Replay {
         return;
       }
       case Step.NodeDetected:
-        for (const node of changed(NodeFlag.Detected)) {
-          await this.#holdOnNode(nodeName(node));
-          await this.#driver.silence(nodeName(node));
-        }
-        return;
+        return this.#driver.silenceAll(changed(NodeFlag.Detected).map(nodeName));
       case Step.TaintEviction:
         return this.#endWait(nodeName(subject), detail);
       case Step.NodeBack: {
@@ -327,12 +331,6 @@ export class Replay {
     }
   }
 
-  /** The replay says when the wait of a pod on a dead node is over, also when the pod asks for a short one. */
-  async #holdOnNode(node: string): Promise<void> {
-    const { pods } = await this.#driver.untilQuiet();
-    await Promise.all(podsOn(node, pods).map((pod) => this.#driver.tolerateFor(pod, HOLD_SECONDS)));
-  }
-
   /** A wait that has begun only gets longer (taint_eviction.go processPodOnNode), so it has to begin again. */
   async #endWait(node: string, seconds: number): Promise<void> {
     const everything = await this.#driver.untilQuiet();
@@ -400,7 +398,7 @@ export class Replay {
   /** For a trap: everything that waited for the replay may go on now, and the cluster must still be stuck. */
   async #ending(): Promise<{ ending: string; reproduced: boolean }> {
     const { property, trace } = this.#way;
-    const { world } = this.#stepper;
+    const { world, codec } = this.#stepper;
     const last = trace.steps.at(-1)?.after ?? trace.start;
     if (property.kind === 'outage') {
       const service = world.services[property.service]!;
@@ -411,9 +409,13 @@ export class Replay {
         reproduced: ready < service.minReady && ready === readyEndpoints(this.#stepper, last, service),
       };
     }
-    await this.#release();
+    await new Release(this.#cluster, this.#driver, this.#stepper, this.#namespaces).run(last);
     if (property.kind === 'stuck-drain') {
-      const left = [...this.#driver.drains.keys()];
+      // A drain of a machine that never comes back waits for the machine and says nothing about the manifests.
+      const left = [...this.#driver.drains.keys()].filter((name) => {
+        const node = world.nodes.findIndex((one) => one.name === name);
+        return world.options.nodesReturn || !(last.head[codec.layout.node + node]! & NodeFlag.Down);
+      });
       return {
         ending:
           left.length > 0
@@ -476,38 +478,6 @@ export class Replay {
     });
   }
 
-  /** Opens all gates until nothing moves any more. */
-  async #release(): Promise<void> {
-    for (;;) {
-      const observed = observe(await this.#driver.settle(), this.#namespaces);
-      let changes = 0;
-      for (const pod of observed.pods) {
-        const marks = pod.metadata.annotations ?? {};
-        if (marks[MARK.frozen]) continue;
-        const mark = pod.metadata.deletionTimestamp ? MARK.finish : MARK.start;
-        if (isPodReady(pod) && !pod.metadata.deletionTimestamp && !isAged(pod)) {
-          await this.#driver.age(pod);
-          changes++;
-        }
-        if (!marks[mark]) {
-          await this.#driver.annotate(pod, mark, 'true');
-          changes++;
-        }
-        if (pod.spec?.schedulingGates) {
-          const path = this.#cluster.api.path('Pod', pod.metadata.namespace!, pod.metadata.name);
-          await this.#cluster.api.request(
-            'PATCH',
-            path,
-            { spec: { schedulingGates: null } },
-            'application/merge-patch+json',
-          );
-          changes++;
-        }
-      }
-      if (changes === 0) return;
-    }
-  }
-
   async #unhappyWorkload(index: number): Promise<string | null> {
     const { world } = this.#stepper;
     const workload = world.workloads[index]!;
@@ -530,11 +500,21 @@ export class Replay {
   }
 }
 
-/** Whether it has been ready for so long that no `minReadySeconds` matters. */
-function isAged({ status }: KubeObject): boolean {
-  const conditions = (status?.conditions ?? []) as { type: string; lastTransitionTime: string }[];
-  const ready = conditions.find(({ type }) => type === 'Ready');
-  return ready !== undefined && Date.now() - Date.parse(ready.lastTransitionTime) > HOLD_SECONDS * 1000;
+/**
+ * `rollingUpdate` goes through a map of Go, whose order is random:
+ * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/daemon/update.go
+ */
+function isOtherDaemonPod(
+  { onlyInCluster, onlyInModel }: { onlyInCluster: string[]; onlyInModel: string[] },
+  steps: TraceStep[],
+): boolean {
+  const isRollout = steps.some(({ step, victims }) => step === Step.SyncDaemonSet && victims.length > 0);
+  const anyNode = (lines: string[]) => lines.map((line) => line.replace(/ on \S+ /, ' ')).sort();
+  return (
+    isRollout &&
+    onlyInCluster.every((line) => line.startsWith('pod DaemonSet/')) &&
+    sameSnapshot(anyNode(onlyInCluster), anyNode(onlyInModel))
+  );
 }
 
 function without(lines: string[], others: string[]): string[] {

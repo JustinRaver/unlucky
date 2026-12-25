@@ -69,8 +69,10 @@ function staleTaints(
   const taints = (spec?.taints ?? []) as { key: string; effect: string }[];
   const has = (key: string) => taints.some((taint) => taint.key === `node.kubernetes.io/${key}`);
   const unreachable = taints.filter(({ key }) => key === 'node.kubernetes.io/unreachable').length;
-  const wanted = silentNodes.has(metadata.name) ? (evicts ? 2 : 1) : 0;
-  if (unreachable !== wanted || (wanted === 0 && has('not-ready'))) {
+  const isSilent = silentNodes.has(metadata.name);
+  // When the last ready node goes, the controller may be faster with its second taint than with the end of all evictions.
+  const isDone = isSilent ? unreachable === 2 || (unreachable === 1 && !evicts) : unreachable === 0;
+  if (!isDone || (!isSilent && has('not-ready'))) {
     return 'its taints are not up to date';
   }
   return Boolean(spec?.unschedulable) === has('unschedulable') ? null : 'its cordon is not up to date';
