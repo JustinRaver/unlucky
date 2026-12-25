@@ -21,10 +21,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (args.version) {
-    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
-      version: string;
-    };
-    process.stdout.write(`${version}\n`);
+    process.stdout.write(`${versionOf()}\n`);
     return 0;
   }
   const input = readInput(args);
@@ -40,6 +37,15 @@ async function main(): Promise<number> {
   if (args.baseline !== null) report = applyBaseline(report, readText(args.baseline), args.baseline);
   process.stdout.write(render(report, args));
   return EXIT[report.verdict];
+}
+
+/** The bundle has no package.json next to it, so `tools/bundle.mjs` writes the version in here. */
+declare const UNLUCKY_VERSION: string | undefined;
+
+function versionOf(): string {
+  if (typeof UNLUCKY_VERSION === 'string') return UNLUCKY_VERSION;
+  const text = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+  return (JSON.parse(text) as { version: string }).version;
 }
 
 /** Milliseconds of work, so that a busy machine does not shorten the search. */

@@ -181,7 +181,9 @@ export class Explainer {
       const unmet = unmetNodeRule(template, world.nodes[node]!);
       if (unmet) return `does not have ${unmet}, which its node selector or node affinity asks for`;
       const taint = taints.find(
-        (own) => own.effect !== 'PreferNoSchedule' && !tolerates(template.tolerations, own),
+        (own) =>
+          (own.effect === 'NoExecute' || (own.effect === 'NoSchedule' && template.nodeName === null)) &&
+          !tolerates(template.tolerations, own),
       );
       if (taint) {
         const value = taint.value && `=${taint.value}`;

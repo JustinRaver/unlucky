@@ -1,6 +1,6 @@
 import { asArray, asRecord, type JsonRecord } from './access.ts';
 import { parseQuantity } from './quantity.ts';
-import { parseAmounts, podTotal, sizesOf } from './pod.ts';
+import { parseAmounts, podTotal, requestAboveLimit, sizesOf } from './pod.ts';
 import type { ContainerResources, Manifests, PodTemplate, Resources } from './types.ts';
 
 /** One entry of the `limits` of a LimitRange. */
@@ -76,6 +76,11 @@ function applyRules(template: PodTemplate, rules: LimitRule[]): PodTemplate {
       limits: podTotal(containers, 'limits', {}, {}),
     };
     rejection ??= violation(rule, total, 'the pod');
+  }
+  for (const { name, requests, limits } of containers) {
+    const above = requestAboveLimit(requests, limits);
+    if (above)
+      rejection ??= `the container ${name} requests more ${above} than the limit that LimitRange gives it`;
   }
   return { ...template, ...sizesOf(containers, template.overhead), rejection };
 }

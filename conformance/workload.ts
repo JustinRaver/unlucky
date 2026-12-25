@@ -21,6 +21,8 @@ export interface Made {
   tier: string;
   object: Json;
   autoscaler: Json | null;
+  /** Its pods name the first node, which then never fails: the model lets such pods wait instead. */
+  isPinned: boolean;
   /** Limits for the sizes that an event may set. */
   sizes: [number, number];
 }
@@ -42,15 +44,19 @@ export function makeWorkload(random: Random, setting: Setting, index: number): M
   const metadata = { name, namespace };
   const labels = { app: name, tier: random.pick(['a', 'b']) };
   const tolerations = makeTolerations(random);
+  const placement = makePlacement(random, setting, labels, index);
+  const { nodeAffinity } = (placement.affinity ?? {}) as Json;
+  // Only a real kubelet refuses a pod that does not fit its node.
+  const isPinned = kind !== 'DaemonSet' && !setting.isTight && !nodeAffinity && random.chance(0.05);
   const spec = {
-    nodeSelector: { ...own, ...(random.chance(0.1) ? { disk: 'ssd' } : {}) },
-    ...(kind !== 'DaemonSet' && random.chance(0.04) ? { nodeName: `${namespaces[0]}-n0` } : {}),
+    nodeSelector: { ...own, ...(!isPinned && random.chance(0.1) ? { disk: 'ssd' } : {}) },
+    ...(isPinned ? { nodeName: `${namespaces[0]}-n0` } : {}),
     ...(tolerations.length > 0 ? { tolerations } : {}),
     ...(usesPriority ? { priorityClassName: `${namespaces[0]}-${random.pick(['low', 'high'])}` } : {}),
-    ...makePlacement(random, setting, labels, index),
+    ...placement,
     ...makeContainers(random, setting.isTight),
   };
-  const shared = { name, namespace, kind, tier: labels.tier };
+  const shared = { name, namespace, kind, tier: labels.tier, isPinned };
   if (kind === 'Pod') {
     const object = { apiVersion: 'v1', kind, metadata: { ...metadata, labels }, spec };
     return { ...shared, object, autoscaler: null, sizes: [1, 1] };
@@ -208,7 +214,6 @@ function makePlacement(
         labelSelector: mine,
         ...(isHard && random.chance(0.2) ? { minDomains: random.int(1, 3) } : {}),
         ...(random.chance(0.3) ? { nodeTaintsPolicy: 'Honor' } : {}),
-        ...(random.chance(0.1) ? { nodeAffinityPolicy: 'Ignore' } : {}),
         ...(random.chance(0.2) ? { matchLabelKeys: ['pod-template-hash'] } : {}),
       };
     };

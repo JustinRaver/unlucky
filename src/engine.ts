@@ -3,7 +3,7 @@ export { check, type CheckHooks } from './report/build.ts';
 export { findFixes, type Fix } from './fix/search.ts';
 export { DEFAULT_SEARCH, type PartialOptions, type SearchOptions } from './check/options.ts';
 export { InputError } from './manifest/errors.ts';
-export { defaultNodes, parseClusterFile } from './manifest/cluster.ts';
+export { chooseNodes, defaultNodes, parseClusterFile, type ClusterChoice } from './manifest/cluster.ts';
 export { parseManifests, type SourceFile } from './manifest/parse.ts';
 export { DEFAULT_OPTIONS, EVENT_KINDS, type EventKind, type ModelOptions } from './model/options.ts';
 export { renderGithub } from './report/github.ts';

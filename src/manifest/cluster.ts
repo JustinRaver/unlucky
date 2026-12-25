@@ -1,6 +1,7 @@
 import { parse } from 'yaml';
 import { asArray, asCount, asRecord, asString, asStringMap, type Json, type JsonRecord } from './access.ts';
 import { InputError } from './errors.ts';
+import type { SourceFile } from './parse.ts';
 import { parseResource } from './quantity.ts';
 import type { NodeSpec, Resources, Taint } from './types.ts';
 
@@ -102,6 +103,29 @@ export function checkUnique(nodes: NodeSpec[], source: string): void {
     if (names.has(name)) throw new InputError(`${source}: two nodes have the name "${name}"`);
     names.add(name);
   }
+}
+
+/** How somebody describes the nodes; the same words as on the command line. */
+export interface ClusterChoice {
+  /** The text of a cluster file. It stands alone: the other fields do not change it. */
+  cluster?: SourceFile | null;
+  nodes?: number | null;
+  zones?: number | null;
+  /** For each node, as in a manifest: `4` or `500m`. */
+  cpu?: string | null;
+  memory?: string | null;
+}
+
+/** The described nodes, the Node objects of the manifests, or three invented nodes in three zones. */
+export function chooseNodes(given: NodeSpec[], choice: ClusterChoice): NodeSpec[] {
+  const { cluster = null, nodes = null, zones = null, cpu = null, memory = null } = choice;
+  if (cluster !== null) return parseClusterFile(cluster.text, cluster.name);
+  const isDescribed = [nodes, zones, cpu, memory].some((part) => part !== null);
+  if (given.length > 0 && !isDescribed) return given;
+  const count = nodes ?? 3;
+  const sizes = Object.entries({ cpu, memory }).filter(([, size]) => size !== null);
+  const room = readRoom(Object.fromEntries(sizes), '--cpu, --memory:');
+  return defaultNodes(count, zones ?? Math.min(3, count), room);
 }
 
 /** Room that the user leaves out has no limit, except that a node takes 110 pods. */

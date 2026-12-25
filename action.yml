@@ -1,0 +1,27 @@
+name: unlucky
+description: Finds the shortest way from ordinary events to an outage or a stuck drain in Kubernetes manifests.
+branding:
+  icon: cloud-lightning
+  color: red
+inputs:
+  paths:
+    description: Files or folders with manifests, separated by spaces
+    default: .
+  args:
+    description: More arguments, for example "--nodes 5 --baseline unlucky.json"
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Look for unlucky days
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        version=$(node -p 'require(process.env.GITHUB_ACTION_PATH + "/package.json").version')
+        curl --fail --silent --show-error --location --output "$RUNNER_TEMP/unlucky.mjs" \
+          "https://github.com/JustinRaver/unlucky/releases/download/v$version/unlucky.mjs"
+        # Both inputs are lists of words; a * in them stays as it is.
+        set -f
+        node "$RUNNER_TEMP/unlucky.mjs" $PATHS $ARGS --format github

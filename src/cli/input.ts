@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultNodes, parseClusterFile, readRoom } from '../manifest/cluster.ts';
+import { chooseNodes } from '../manifest/cluster.ts';
 import { InputError } from '../manifest/errors.ts';
 import { parseManifests, type SourceFile } from '../manifest/parse.ts';
 import type { Manifests, NodeSpec } from '../manifest/types.ts';
@@ -33,18 +33,13 @@ export function readInput(args: Arguments): Input {
   if (manifests.workloads.length === 0) {
     throw new InputError('the manifests contain no Deployment, StatefulSet, DaemonSet, ReplicaSet or Pod');
   }
-  return { files, manifests, nodes: chooseNodes(args, manifests) };
+  return { files, manifests, nodes: readNodes(args, manifests) };
 }
 
-function chooseNodes(args: Arguments, manifests: Manifests): NodeSpec[] {
-  if (args.cluster !== null) return parseClusterFile(readText(args.cluster), args.cluster);
+function readNodes(args: Arguments, manifests: Manifests): NodeSpec[] {
   if (args.context !== null) return parseManifests([kubectl(args, ['get', 'nodes'], 'nodes')]).nodes;
-  const isSized = args.nodes !== null || args.zones !== null || args.cpu !== null || args.memory !== null;
-  if (manifests.nodes.length > 0 && !isSized) return manifests.nodes;
-  const count = args.nodes ?? 3;
-  const sizes = Object.entries({ cpu: args.cpu, memory: args.memory }).filter(([, size]) => size !== null);
-  const room = readRoom(Object.fromEntries(sizes), '--cpu, --memory:');
-  return defaultNodes(count, args.zones ?? Math.min(3, count), room);
+  const cluster = args.cluster === null ? null : { name: args.cluster, text: readText(args.cluster) };
+  return chooseNodes(manifests.nodes, { ...args, cluster });
 }
 
 function readPath(path: string): SourceFile[] {

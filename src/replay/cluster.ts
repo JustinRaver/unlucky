@@ -41,6 +41,8 @@ export interface Activity {
   open: number;
   /** Grows with every piece of work, so an equal value means that nothing happened in between. */
   total: number;
+  /** The part of `total` that each queue has. */
+  added: ReadonlyMap<string, number>;
 }
 
 /** A real etcd, API server, controller manager and scheduler in one container; kwok plays the kubelets. */
@@ -136,11 +138,15 @@ export class KwokCluster {
     ]);
     let open = 0;
     let total = 0;
+    const added = new Map<string, number>();
     for (const { name, labels, value } of controllers) {
       if (!QUEUES.has(labels.name ?? '')) continue;
       if (name === 'workqueue_depth') open += value;
       if (name === 'workqueue_unfinished_work_seconds' && value > 0) open++;
-      if (name === 'workqueue_adds_total') total += value;
+      if (name === 'workqueue_adds_total') {
+        total += value;
+        added.set(labels.name!, value);
+      }
     }
     for (const { name, labels, value } of scheduler) {
       const isActive = labels.queue === 'active' || labels.queue === 'backoff';
@@ -149,7 +155,7 @@ export class KwokCluster {
         total += value;
       }
     }
-    return { open, total };
+    return { open, total, added };
   }
 
   /** How often the scheduler looked again at pods for which no event had given it a reason to. */

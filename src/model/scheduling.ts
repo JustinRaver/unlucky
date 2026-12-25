@@ -130,6 +130,7 @@ export function compileScheduling(
       Number(attraction.every((rule) => rule.matches[other] === 1)),
     );
     const nodeAllowed = nodes.map((node) => unmetNodeRule(template, node) === null);
+    const isPinned = template.nodeName !== null;
     const defaultSpread = (): SpreadRule[] =>
       DEFAULT_SPREAD.map(({ maxSkew, topologyKey }) => ({
         constraint: { ...SOFT_CONSTRAINT, maxSkew, topologyKey },
@@ -160,7 +161,7 @@ export function compileScheduling(
             Number(
               constraints.every(({ topologyKey }) => topologyKey in node.labels) &&
                 (!constraint.honorAffinity || nodeAllowed[n]!) &&
-                (!constraint.honorTaints || toleratesHardTaints(template, node)),
+                (!constraint.honorTaints || toleratesTaints(template, node, HARD_EFFECTS)),
             ),
           ),
           isDefault: false,
@@ -170,27 +171,30 @@ export function compileScheduling(
     return {
       allowedNodes: Uint8Array.from(nodes, (node, n) =>
         Number(
-          template.nodeName === null
-            ? nodeAllowed[n]! && toleratesHardTaints(template, node)
-            : node.name === template.nodeName,
+          nodeAllowed[n]! &&
+            (isPinned
+              ? node.name === template.nodeName && toleratesTaints(template, node, ['NoExecute'])
+              : toleratesTaints(template, node, HARD_EFFECTS)),
         ),
       ),
-      // A pod with a fixed node name never passes through the scheduler.
-      toleratesUnschedulable:
-        template.nodeName !== null || tolerates(template.tolerations, lifecycleTaint('unschedulable')),
+      // A pod with a fixed node name never passes through the scheduler. The kubelet of the node checks the room, the
+      // node affinity and the taints with NoExecute: pkg/kubelet/lifecycle/predicate.go
+      toleratesUnschedulable: isPinned || tolerates(template.tolerations, lifecycleTaint('unschedulable')),
       toleratesUnreachable: tolerates(template.tolerations, lifecycleTaint('unreachable')),
-      repelledBy: mergeByTopology([
-        ...ownRepulsion[index]!,
-        ...ownRepulsion.flatMap((rules, other) =>
-          rules
-            .filter((rule) => rule.matches[index] === 1)
-            .map((rule) => ({ ...rule, matches: onlyKind(pods.length, other) })),
-        ),
-      ]),
-      attractedTo: attraction.map((rule) => ({ ...rule, matches: matchesAll })),
+      repelledBy: isPinned
+        ? []
+        : mergeByTopology([
+            ...ownRepulsion[index]!,
+            ...ownRepulsion.flatMap((rules, other) =>
+              rules
+                .filter((rule) => rule.matches[index] === 1)
+                .map((rule) => ({ ...rule, matches: onlyKind(pods.length, other) })),
+            ),
+          ]),
+      attractedTo: isPinned ? [] : attraction.map((rule) => ({ ...rule, matches: matchesAll })),
       requiredCompany: attraction,
       attractedToItself: matchesAll[index] === 1,
-      hardSpread: spreadRules(true),
+      hardSpread: isPinned ? [] : spreadRules(true),
       softSpread: template.spread.length > 0 || pod.group === null ? spreadRules(false) : defaultSpread(),
       preferredNodeWeights: Float64Array.from(nodes, (node) =>
         template.preferredNodes.reduce(
@@ -233,9 +237,12 @@ function mergeByTopology(rules: AffinityRule[]): AffinityRule[] {
   return [...merged.values()];
 }
 
-export function toleratesHardTaints(template: PodTemplate, node: NodeSpec): boolean {
+/** The effects that keep the scheduler away from a node. */
+const HARD_EFFECTS = ['NoSchedule', 'NoExecute'];
+
+function toleratesTaints(template: PodTemplate, node: NodeSpec, effects: string[]): boolean {
   return node.taints.every(
-    (taint) => taint.effect === 'PreferNoSchedule' || tolerates(template.tolerations, taint),
+    (taint) => !effects.includes(taint.effect) || tolerates(template.tolerations, taint),
   );
 }
 

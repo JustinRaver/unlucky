@@ -104,7 +104,7 @@ function makeNodes(random: Random, namespace: string, own: Json, isTight: boolea
       ...(random.chance(0.5) ? { disk: 'ssd' } : {}),
     };
     const effect = random.pick(['NoSchedule', 'PreferNoSchedule', 'NoExecute']);
-    const taints = random.chance(0.12) ? [{ key: 'team', value: 'a', effect }] : [];
+    const taints = index > 0 && random.chance(0.12) ? [{ key: 'team', value: 'a', effect }] : [];
     return {
       apiVersion: 'v1',
       kind: 'Node',
@@ -204,6 +204,7 @@ function makeEvents(random: Random, workloads: Made[], nodes: MadeNode[]): Clust
   const events: ClusterEvent[] = [];
   const cordoned = new Set([...nodes.keys()].filter((node) => nodes[node]!.spec.unschedulable));
   const down = new Set<number>();
+  const mayFail = (node: number) => node > 0 || !workloads.some(({ isPinned }) => isPinned);
   const broken = new Set<number>();
   const pickWhere = (test: (workload: Made) => boolean) => {
     const matching = workloads.map((_, index) => index).filter((index) => test(workloads[index]!));
@@ -255,14 +256,14 @@ function makeEvents(random: Random, workloads: Made[], nodes: MadeNode[]): Clust
         events.push({ kind: 'uncordon', node });
         break;
       case 'node-failure':
-        if (down.size > 0) break;
+        if (down.size > 0 || !mayFail(node)) break;
         down.add(node);
         events.push({ kind: 'node-failure', nodes: [node] });
         break;
       case 'zone-failure': {
         const zoneOf = (index: number) => nodes[index]!.metadata.labels[ZONE] ?? index;
-        if (down.size > 0) break;
         const zone = [...nodes.keys()].filter((other) => zoneOf(other) === zoneOf(node));
+        if (down.size > 0 || !zone.every(mayFail)) break;
         zone.forEach((other) => down.add(other));
         events.push({ kind: 'node-failure', nodes: zone });
         break;

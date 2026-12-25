@@ -63,16 +63,28 @@ function parseContainers(spec: JsonRecord, where: string): ContainerResources[] 
       const container = asRecord(entry, where);
       const resources = asRecord(container.resources, `${where}.resources`);
       const limits = parseAmounts(resources.limits, `${where}.resources.limits`);
+      const requests = parseAmounts(resources.requests, `${where}.resources.requests`);
+      const above = requestAboveLimit(requests, limits);
+      if (above) {
+        throw new InputError(
+          `${where}: a container requests more ${above} than its limit, which Kubernetes rejects`,
+        );
+      }
       const role = list === 'containers' ? 'main' : container.restartPolicy === 'Always' ? 'sidecar' : 'init';
       return {
         name: String(container.name ?? 'main'),
         role,
         // The API server copies a limit to the request when the request is missing.
-        requests: { ...limits, ...parseAmounts(resources.requests, `${where}.resources.requests`) },
+        requests: { ...limits, ...requests },
         limits,
       };
     });
   return [...read('containers'), ...read('initContainers')];
+}
+
+/** The API server does not accept a pod with such a container. */
+export function requestAboveLimit(requests: Resources, limits: Resources): string | undefined {
+  return Object.keys(requests).find((name) => requests[name]! > (limits[name] ?? Infinity));
 }
 
 export function parseAmounts(input: Json | undefined, where: string): Resources {

@@ -26,13 +26,15 @@ const TELLING = new Set([
   'revert',
 ]);
 
+/** Keeps `2/2 → 1/2` on one line; the output has ordinary spaces. */
+const NO_BREAK = '\u00a0';
 const LABEL_WIDTH = 5;
 const DEFAULT_WIDTH = 80;
 /** Longer lines are hard to read. */
 const MOST_WIDTH = 110;
 
 export function renderText(report: Report, options: TextOptions): string {
-  return `${new TextReport(report, options).render()}\n`;
+  return `${new TextReport(report, options).render().replaceAll(NO_BREAK, ' ')}\n`;
 }
 
 /** One sentence that stands for the finding, without its reasons. */
@@ -214,8 +216,8 @@ class TextReport {
   #effects({ effects }: StoryStep): string {
     if (effects.length === 0) return '';
     const texts = effects.map(({ service, before, wantedBefore, after, wantedAfter }) => {
-      // One word, so that no line ends in the middle of it.
-      const text = `${service}\u00a0${before}/${wantedBefore}\u00a0→\u00a0${after}/${wantedAfter}`;
+      const words = [service, `${before}/${wantedBefore}`, '→', `${after}/${wantedAfter}`];
+      const text = words.join(NO_BREAK);
       return after < before ? this.#paint.bad(text) : this.#paint.good(text);
     });
     return ` [${texts.join(', ')}]`;

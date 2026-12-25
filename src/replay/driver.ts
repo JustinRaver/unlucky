@@ -8,6 +8,7 @@ import { type Everything, lostNodes, refusedOwners, unfinishedWork } from './unf
 
 const QUIET_MS = 150;
 const POLL_MS = 60;
+const TOUCH_MS = 2000;
 
 interface ClusterMessage {
   metadata: { creationTimestamp: string };
@@ -74,9 +75,34 @@ export class Driver {
       if (refused.length === 0) return before;
       // After each refusal of a quota a controller waits twice as long for its next try, up to 1000 seconds. Any
       // update of its object makes it try at once: see the comment in replica_set.go updateRS.
-      await Promise.all(refused.map((owner) => this.#touch(owner)));
+      await this.#touchAll(refused);
       const after = await this.#untilIdle();
       if (podNames(after) === podNames(before)) return after;
+    }
+  }
+
+  /**
+   * An annotation is no new generation, so no status says that the controller saw it; the work that its queue got
+   * does. A try that the controller makes by itself can swallow a touch, so what is missing is touched again.
+   */
+  async #touchAll(owners: KubeObject[]): Promise<void> {
+    const wanted = new Map<string, number>();
+    const { added } = await this.#cluster.activity();
+    for (const { kind } of owners) {
+      const queue = kind!.toLowerCase();
+      wanted.set(queue, (wanted.get(queue) ?? added.get(queue) ?? 0) + 1);
+    }
+    const end = Date.now() + this.#limitMs;
+    for (;;) {
+      await Promise.all(owners.map((owner) => this.#touch(owner)));
+      const next = Date.now() + TOUCH_MS;
+      while (Date.now() < next) {
+        const now = (await this.#cluster.activity()).added;
+        if ([...wanted].every(([queue, amount]) => (now.get(queue) ?? 0) >= amount)) return;
+        await delay(POLL_MS);
+      }
+      if (Date.now() > end)
+        throw new Error(`the controllers did not notice an update in ${this.#limitMs / 1000} s`);
     }
   }
 
