@@ -4,7 +4,7 @@ import { parseIntOrPercent } from '../src/manifest/quantity.ts';
 import { syncDaemonSet, type DaemonNode } from '../src/model/daemonset.ts';
 import { resolveFenceposts, syncDeployment, type DeploymentView } from '../src/model/deployment.ts';
 import { chooseVictims, type VictimGroup } from '../src/model/replicaset.ts';
-import { syncStatefulSet, type StatefulPod } from '../src/model/statefulset.ts';
+import { acceptedCreations, syncStatefulSet, type StatefulPod } from '../src/model/statefulset.ts';
 
 const limits = (surge: number | string, unavailable: number | string) => ({
   maxSurge: parseIntOrPercent(surge, 'maxSurge'),
@@ -140,4 +140,18 @@ test('a DaemonSet does not replace old pods while a node has none, for example b
   const old: DaemonNode = { eligible: true, pods: [{ revision: 0, available: true }], terminating: false };
   const empty: DaemonNode = { eligible: true, pods: [], terminating: false };
   assert.deepEqual(syncDaemonSet([old, empty], 1, 1, false), { create: [1], replaceNow: [], replaceOne: [] });
+});
+
+test('under a quota a parallel StatefulSet gets any pods of the batch that hits the limit', () => {
+  assert.deepEqual(acceptedCreations(3, 2, false), [[0, 1]]);
+  assert.deepEqual(acceptedCreations(3, 2, true), [
+    [0, 1],
+    [0, 2],
+  ]);
+  assert.deepEqual(acceptedCreations(5, 3, true), [[0, 1, 2]]);
+  assert.deepEqual(acceptedCreations(5, 4, true), [
+    [0, 1, 2, 3],
+    [0, 1, 2, 4],
+  ]);
+  assert.deepEqual(acceptedCreations(2, 0, true), [[]]);
 });

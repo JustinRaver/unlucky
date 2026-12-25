@@ -233,8 +233,9 @@ export class Explainer {
   }
 }
 
+/** Names such as `db-2` stay as they are. */
 function capitalize(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  return text.replace(/^a /, 'A ');
 }
 
 function shortList(names: string[]): string {

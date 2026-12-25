@@ -93,6 +93,7 @@ export class Replay {
     const { api } = this.#cluster;
     const { world, codec } = this.#stepper;
     for (const node of world.nodes) await api.create(clusterNode(node));
+    await this.#driver.untilQuiet();
     const existing = new Set((await api.list('Namespace')).map(({ metadata }) => metadata.name));
     for (const name of this.#namespaces) {
       if (existing.has(name)) continue;

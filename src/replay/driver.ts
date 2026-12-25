@@ -3,7 +3,7 @@ import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
 import { MARK } from './stages.ts';
-import { type Everything, unfinishedWork } from './unfinished.ts';
+import { type Everything, refusedOwners, unfinishedWork } from './unfinished.ts';
 
 const QUIET_MS = 150;
 const POLL_MS = 60;
@@ -16,6 +16,7 @@ export class Driver {
   /** Drains that still wait for pods, by node name. */
   readonly drains = new Set<string>();
   readonly #silent = new Set<string>();
+  #touches = 0;
 
   constructor(cluster: KwokCluster, gated: boolean, limitMs = 60_000) {
     this.#cluster = cluster;
@@ -46,6 +47,24 @@ export class Driver {
    * A cluster that does not get there within the limit is an error, never a result.
    */
   async untilQuiet(): Promise<Everything> {
+    for (;;) {
+      const before = await this.#untilIdle();
+      const refused = refusedOwners(before);
+      if (refused.length === 0) return before;
+      // After each refusal of a quota a controller waits twice as long for its next try, up to 1000 seconds. Any
+      // update of its object makes it try at once: see the comment in replica_set.go updateRS.
+      await Promise.all(refused.map((owner) => this.#touch(owner)));
+      const after = await this.#untilIdle();
+      if (podNames(after) === podNames(before)) return after;
+    }
+  }
+
+  async #touch({ kind, metadata }: KubeObject): Promise<void> {
+    const patch = { metadata: { annotations: { 'unlucky.dev/touched': String(++this.#touches) } } };
+    await this.#cluster.api.patch(kind!, metadata.namespace!, metadata.name, patch);
+  }
+
+  async #untilIdle(): Promise<Everything> {
     const end = Date.now() + this.#limitMs;
     let reason = '';
     while (Date.now() < end) {
@@ -173,6 +192,13 @@ export class Driver {
     };
     await this.#cluster.api.patch('Node', '', node, { status: { conditions: [condition] } }, 'status');
   }
+}
+
+function podNames({ pods }: Everything): string {
+  return pods
+    .map(({ metadata }) => metadata.uid)
+    .sort()
+    .join();
 }
 
 function podsOn(node: string, pods: KubeObject[]): KubeObject[] {

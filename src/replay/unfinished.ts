@@ -97,8 +97,7 @@ function mustLeave({ spec }: KubeObject): boolean {
   return Math.min(...matching.map(({ tolerationSeconds }) => tolerationSeconds ?? Infinity)) < SOON_SECONDS;
 }
 
-/** The usage must be right, and a ReplicaSet that was refused before must have used the room. */
-function staleQuota({ metadata, status }: KubeObject, { pods, replicaSets }: Everything): string | null {
+function staleQuota({ metadata, status }: KubeObject, { pods }: Everything): string | null {
   const { used, hard } = (status ?? {}) as { used?: Record<string, string>; hard?: Record<string, string> };
   if (used?.pods === undefined || hard?.pods === undefined) return null;
   const own = pods.filter((pod) => pod.metadata.namespace === metadata.namespace);
@@ -106,12 +105,17 @@ function staleQuota({ metadata, status }: KubeObject, { pods, replicaSets }: Eve
     (pod) => !(pod.metadata.deletionTimestamp && pod.metadata.annotations?.[MARK.frozen]),
   );
   if (Number(used.pods) !== counted.length) return `says ${used.pods} pods, but there are ${counted.length}`;
-  if (Number(used.pods) >= Number(hard.pods)) return null;
-  const isRefused = replicaSets.some(
-    ({ metadata: set, spec, status: state }) =>
-      set.namespace === metadata.namespace && Number(spec?.replicas ?? 0) > Number(state?.replicas ?? 0),
-  );
-  return isRefused ? 'has room that a ReplicaSet has not used yet' : null;
+  return null;
+}
+
+/** Controllers that a quota refused a pod, or may have. */
+export function refusedOwners({ quotas, replicaSets, statefulSets, daemonSets }: Everything): KubeObject[] {
+  const limited = new Set(quotas.map(({ metadata }) => metadata.namespace));
+  const isShort = ({ metadata, spec, status }: KubeObject) =>
+    limited.has(metadata.namespace) &&
+    Number(status?.replicas ?? status?.currentNumberScheduled ?? 0) <
+      Number(status?.desiredNumberScheduled ?? spec?.replicas ?? 0);
+  return [...replicaSets, ...statefulSets, ...daemonSets].filter(isShort);
 }
 
 /** An autoscaler corrects such a size without any metrics, but only looks every few seconds. */

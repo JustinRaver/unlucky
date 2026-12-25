@@ -70,3 +70,26 @@ export function syncStatefulSet(view: StatefulSetView, rules: StatefulSetRules):
   }
   return actions;
 }
+
+/**
+ * Which of the wanted pods a quota with too little room lets in, as indexes. An ordered set creates one after
+ * the other; a parallel one in batches of 1, 2, 4 and so on, side by side, and stops after a batch with an error.
+ */
+export function acceptedCreations(wanted: number, room: number, parallel: boolean): number[][] {
+  const first = (count: number) => Array.from({ length: count }, (_, index) => index);
+  if (room >= wanted || !parallel) return [first(Math.min(wanted, room))];
+  let done = 0;
+  for (let batch = 1; done + batch <= room; batch *= 2) done += batch;
+  const nextBatch = Math.min(done + 1, wanted - done);
+  const lucky = subsets(nextBatch, room - done);
+  return lucky.map((picked) => [...first(done), ...picked.map((index) => done + index)]);
+}
+
+function subsets(count: number, size: number, from = 0): number[][] {
+  if (size === 0) return [[]];
+  const found: number[][] = [];
+  for (let first = from; first <= count - size; first++) {
+    for (const rest of subsets(count, size - 1, first + 1)) found.push([first, ...rest]);
+  }
+  return found;
+}

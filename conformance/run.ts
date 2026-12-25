@@ -120,6 +120,8 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   const driver = new Driver(cluster, false);
   const all = batch.map((own) => new Running(own));
   for (const { world } of all) for (const node of world.nodes) await api.create(clusterNode(node));
+  // A new node has a taint until it is ready, and a scheduler that sees the taint makes other choices.
+  await driver.untilQuiet();
   await Promise.all(
     all.map(async (running) => {
       const { namespace, file } = running.case;

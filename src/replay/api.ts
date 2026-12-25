@@ -61,7 +61,9 @@ export class KubeApi {
   }
 
   async list(kind: string, namespace = ''): Promise<KubeObject[]> {
-    return ((await this.request('GET', this.path(kind, namespace))) as { items: KubeObject[] }).items;
+    const { items } = (await this.request('GET', this.path(kind, namespace))) as { items: KubeObject[] };
+    // The entries of a list come without their kind.
+    return items.map((item) => ({ ...item, kind }));
   }
 
   create(object: KubeObject, namespace = ''): Promise<KubeObject> {

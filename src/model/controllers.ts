@@ -6,7 +6,7 @@ import { planPreemption } from './preemption.ts';
 import { chooseVictims, type VictimGroup } from './replicaset.ts';
 import { preferredNodes } from './scoring.ts';
 import { NodeFlag, Phase, Word } from './state.ts';
-import { syncStatefulSet, type StatefulPod } from './statefulset.ts';
+import { acceptedCreations, syncStatefulSet, type StatefulPod } from './statefulset.ts';
 import type { Stepper } from './stepper.ts';
 import { Step } from './steps.ts';
 import { kindOf, type ModelWorkload } from './world.ts';
@@ -157,19 +157,20 @@ function syncStatefulSetStep(stepper: Stepper, workload: ModelWorkload): void {
       onDelete: workload.spec.strategy === 'OnDelete',
     },
   );
-  const create = actions.create.slice(
-    0,
-    Math.min(actions.create.length, stepper.quotaRoom(current, workload)),
-  );
+  const wanted = actions.create.length;
+  const room = stepper.quotaRoom(current, workload);
   // An error while creating a pod ends the pass.
-  const remove = create.length < actions.create.length ? [] : actions.remove;
-  if (create.length + remove.length === 0) return;
-  const next = stepper.begin();
-  for (const { ordinal, revision } of create) {
-    next.add(codec.pack(kindOf(workload, revision, ordinal), -1, Phase.Unscheduled));
+  const remove = room < wanted ? [] : actions.remove;
+  if (Math.min(wanted, room) + remove.length === 0) return;
+  for (const accepted of acceptedCreations(wanted, room, workload.spec.parallel)) {
+    const next = stepper.begin();
+    for (const index of accepted) {
+      const { ordinal, revision } = actions.create[index]!;
+      next.add(codec.pack(kindOf(workload, revision, ordinal), -1, Phase.Unscheduled));
+    }
+    for (const ordinal of remove) stepper.terminate(next, codes[ordinal]!);
+    stepper.commit(Step.SyncStatefulSet, workload.index, accepted.length);
   }
-  for (const ordinal of remove) stepper.terminate(next, codes[ordinal]!);
-  stepper.commit(Step.SyncStatefulSet, workload.index, create.length);
 }
 
 function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
