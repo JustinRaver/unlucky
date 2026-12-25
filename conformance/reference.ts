@@ -4,19 +4,15 @@ import { isExternal, Step } from '../src/model/steps.ts';
 import { readyEndpoints } from '../src/model/goals.ts';
 import { type Snapshot, snapshotOfModel } from '../src/replay/snapshot.ts';
 import type { ClusterEvent } from './generate.ts';
+import { oneByOne, withEarlyQuota, withOldAvailability } from './repeat.ts';
 
 export function endpointLine(service: string, ready: number): string {
   return `Service/${service} has ${ready} ready endpoints`;
 }
 
-/** Whether the state still has all these pods, in the same phases. */
-function holds(state: State, pods: number[]): boolean {
-  const rest = [...pods];
-  for (let i = 0; i < state.count; i++) {
-    const index = rest.indexOf(state.pods[i]!);
-    if (index >= 0) rest.splice(index, 1);
-  }
-  return rest.length === 0;
+/** What a ReplicaSet of a Deployment has to have: how a rollout goes on depends on it, but no pod may show it. */
+export function sizeLine(deployment: string, revision: number, size: number): string {
+  return `Deployment/${deployment} version ${revision} wants ${size}`;
 }
 
 /** Follows all the states that the model allows for a cluster of which only the settled states are seen. */
@@ -25,10 +21,13 @@ export class Reference {
   /** The states that fit to everything seen so far. */
   possible: State[];
   readonly #maxStates: number;
+  readonly #showsSizes: boolean;
 
-  constructor(stepper: Stepper, maxStates: number) {
+  /** With `showsSizes` a snapshot has the sizes of the ReplicaSets, too. */
+  constructor(stepper: Stepper, maxStates: number, showsSizes = false) {
     this.stepper = stepper;
     this.#maxStates = maxStates;
+    this.#showsSizes = showsSizes;
     this.possible = [this.#beforeStart()];
   }
 
@@ -123,72 +122,32 @@ export class Reference {
       .sort();
   }
 
-  /**
-   * The settled states after an event when the pods that one step of a controller deletes go one after the other, with
-   * new pods and placements in between, or `null` when there are too many. For the scheduler a stopping pod does not
-   * count in a topology spread, so the place that a new pod may take depends on how many are stopping already.
-   */
+  /** The settled states after an event when the pods that one step of a controller deletes go one after the other. */
   settleOneByOne(before: State[], event: ClusterEvent): Snapshot[] | null {
-    const { stepper } = this;
-    const { possible } = this;
-    this.possible = before;
-    this.apply(event);
-    const starts = this.possible;
-    this.possible = possible;
-
-    const seen = new Set<string>();
-    const queue: { state: State; leaving: number[] }[] = [];
-    const arrive = (state: State, leaving: number[]) => {
-      state.sortPods();
-      const key = `${state.head.join()}|${state.pods.subarray(0, state.count).join()}|${leaving.join()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      queue.push({ state, leaving });
-    };
-    for (const state of starts) arrive(state, []);
-    stepper.filter = { events: false, controllersFirst: false, preferredNodes: false };
-    const settled: Snapshot[] = [];
-    for (let entry = queue.pop(); entry; entry = queue.pop()) {
-      if (seen.size > this.#maxStates) return null;
-      const { state, leaving } = entry;
-      for (const pod of new Set(leaving)) {
-        const next = this.#copy(state);
-        stepper.terminate(next, pod);
-        stepper.settle(next);
-        arrive(next, leaving.toSpliced(leaving.indexOf(pod), 1));
-      }
-      stepper.current.copyFrom(state);
-      let moves = 0;
-      stepper.expand((step, subject, detail) => {
-        if (isExternal(step) || step === Step.NodeBack) return;
-        moves++;
-        const victims = [...stepper.victims].sort((a, b) => a - b);
-        if (leaving.length > 0) {
-          const isOtherNode =
-            step === Step.TaintEviction && leaving.every((pod) => stepper.codec.node(pod) !== subject);
-          if (victims.length === 0 && holds(stepper.next, leaving)) arrive(this.#copy(stepper.next), leaving);
-          else if (victims.length > 0 && isOtherNode)
-            arrive(
-              this.#copy(state),
-              [...leaving, ...victims].sort((a, b) => a - b),
-            );
-          return;
-        }
-        arrive(this.#copy(stepper.next), []);
-        if (victims.length > 1) arrive(this.#withoutDeletions(state, step, subject, detail), victims);
-      });
-      if (moves === 0 && leaving.length === 0) settled.push(this.snapshot(state));
-    }
-    return settled;
+    const starts = this.#startsAfter(before, event).map(([, state]) => state);
+    return this.#snapshots(oneByOne(this.stepper.world, starts, this.#maxStates));
   }
 
-  /** What a step does before its first pod goes: a preemption reserves the node for its pod. */
-  #withoutDeletions(state: State, step: Step, pod: number, node: number): State {
-    const { codec } = this.stepper;
-    const next = this.#copy(state);
-    if (step === Step.Preempt)
-      next.pods[next.indexOf(pod)] = codec.pack(codec.kind(pod), node, Phase.Unscheduled);
-    return next;
+  /** The same when a quota has room for new pods before their controller notices that the old ones are gone. */
+  settleWithEarlyQuota(before: State[], event: ClusterEvent): Snapshot[] | null {
+    const starts = this.#startsAfter(before, event).map(([, state]) => state);
+    return this.#snapshots(withEarlyQuota(this.stepper.world, starts, this.#maxStates));
+  }
+
+  /** The same when a Deployment still counts pods as available that are not any more. */
+  settleWithOldAvailability(before: State[], event: ClusterEvent): Snapshot[] | null {
+    const starts = this.#startsAfter(before, event);
+    return this.#snapshots(withOldAvailability(this.stepper.world, starts, this.#maxStates));
+  }
+
+  #startsAfter(before: State[], event: ClusterEvent): [before: State, after: State][] {
+    const states =
+      event.kind === 'node-back' ? before.map((state) => this.#withoutStopping(state, event.nodes)) : before;
+    return states.flatMap((state) => this.#after(state, event).map((next): [State, State] => [state, next]));
+  }
+
+  #snapshots(states: State[] | null): Snapshot[] | null {
+    return states && states.map((state) => this.snapshot(state));
   }
 
   /** Keeps the states that look like the cluster. */
@@ -203,7 +162,20 @@ export class Reference {
     const endpoints = this.stepper.world.services.map((service) =>
       endpointLine(service.spec.name, readyEndpoints(this.stepper, state, service)),
     );
-    return [...snapshotOfModel(this.stepper, state), ...endpoints].sort();
+    return [...snapshotOfModel(this.stepper, state), ...endpoints, ...this.#sizes(state)].sort();
+  }
+
+  #sizes(state: State): Snapshot {
+    if (!this.#showsSizes) return [];
+    const { world, codec } = this.stepper;
+    return world.workloads.flatMap((workload) => {
+      if (workload.spec.kind !== 'Deployment') return [];
+      const at = codec.offset(workload) + Word.Spec;
+      const sizes = Array.from(state.head.subarray(at, at + world.revisions));
+      return sizes.flatMap((size, revision) =>
+        size > 0 ? [sizeLine(workload.spec.title, revision, size)] : [],
+      );
+    });
   }
 
   /** The API server did not accept a Pod without a controller, because of a quota or a LimitRange. */
@@ -227,16 +199,18 @@ export class Reference {
    * the old pods go, the cluster settles, and then the node is ready.
    */
   #completeDeletions(nodes: number[]): void {
-    const { codec } = this.stepper;
-    this.possible = this.possible.map((state) => {
-      const next = this.#copy(state);
-      for (let i = next.count - 1; i >= 0; i--) {
-        const pod = next.pods[i]!;
-        if (codec.phase(pod) === Phase.Terminating && nodes.includes(codec.node(pod))) next.removeAt(i);
-      }
-      return next;
-    });
+    this.possible = this.possible.map((state) => this.#withoutStopping(state, nodes));
     this.settle();
+  }
+
+  #withoutStopping(state: State, nodes: number[]): State {
+    const { codec } = this.stepper;
+    const next = this.#copy(state);
+    for (let i = next.count - 1; i >= 0; i--) {
+      const pod = next.pods[i]!;
+      if (codec.phase(pod) === Phase.Terminating && nodes.includes(codec.node(pod))) next.removeAt(i);
+    }
+    return next;
   }
 
   #after(state: State, event: ClusterEvent): State[] {

@@ -192,6 +192,14 @@ export class Replay {
       const object = later.get(workload);
       if (later.delete(workload)) await api.create(object!, workload.spec.namespace);
     };
+    // The API server lets every pod in until the controller has written the limits into the status of a new quota.
+    await this.#driver.untilQuiet();
+    // Nobody creates a Pod again that a quota refused, so these come before the controllers can take the room.
+    for (const pod of order) {
+      const workload = this.#stepper.workloadOf(pod);
+      if (workload.spec.kind === 'Pod' && workload.quotas.length > 0 && !isBoundAtBirth(this.#stepper, pod))
+        await createWorkload(workload);
+    }
     for (const pod of order) {
       await createWorkload(this.#stepper.workloadOf(pod));
       const target = this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet' ? codec.node(pod) : -1;
@@ -563,14 +571,15 @@ function without(lines: string[], others: string[]): string[] {
   });
 }
 
-/** Whether in one of the states several controllers want the last room of a quota at the same time. */
+/** Whether in one of the states several owners of pods want the last room of a quota at the same time. */
 export function hasQuotaRace(stepper: Stepper, states: State[]): boolean {
   return states.some((state) => {
     const waiting = stepper.world.workloads.filter(
       (workload) => workload.quotas.length > 0 && stepper.missingPods(state, workload) > 0,
     );
+    const owners = waiting.reduce((sum, workload) => sum + stepper.missingOf(state, workload).length, 0);
     return (
-      waiting.length > 1 &&
+      owners > 1 &&
       waiting.some((workload) => {
         const room = stepper.quotaRoom(state, workload);
         return room > 0 && stepper.isQuotaContested(state, room);

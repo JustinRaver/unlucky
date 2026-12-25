@@ -50,14 +50,13 @@ function syncDeploymentStep(stepper: Stepper, workload: ModelWorkload): void {
     target: current.head[at + Word.Target]!,
     spec: Array.from(current.head.subarray(at + Word.Spec, at + Word.Spec + revisions)),
     desired: Array.from(current.head.subarray(at + Word.Spec + revisions, at + Word.Spec + 2 * revisions)),
-    available: new Array<number>(revisions).fill(0),
+    available: stepper.availablePods(current, workload),
   };
   let oldPodsExist = false;
   for (let i = 0; i < current.count; i++) {
     const pod = current.pods[i]!;
     const kind = world.kinds[codec.kind(pod)]!;
     if (kind.workload !== workload.index) continue;
-    if (isAvailable(codec.phase(pod))) view.available[kind.revision]!++;
     if (kind.revision !== view.target) oldPodsExist = true;
   }
   const strategy = spec.strategy === 'Recreate' ? 'Recreate' : 'RollingUpdate';

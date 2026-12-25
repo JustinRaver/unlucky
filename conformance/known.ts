@@ -1,7 +1,14 @@
 import type { Snapshot } from '../src/replay/snapshot.ts';
 
-/** Five things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
-export type Known = 'old-budget' | 'exceeded-quota' | 'replaced-twice' | 'late-taint' | 'one-by-one';
+/** Things that Kubernetes can do and the model leaves out. Each one excuses only what it can cause. */
+export type Known =
+  | 'old-budget'
+  | 'exceeded-quota'
+  | 'replaced-twice'
+  | 'late-taint'
+  | 'one-by-one'
+  | 'early-quota'
+  | 'old-availability';
 
 export interface Facts {
   /**
@@ -29,6 +36,10 @@ export interface Facts {
   placedAfterTaint?: Snapshot;
   /** The states of the model when pods that go together are deleted one after the other. Slow, so only on demand. */
   oneByOne?: () => Snapshot[];
+  /** The same when a quota has room before the controller notices that its pod is gone. */
+  withEarlyQuota?: () => Snapshot[];
+  /** The same when a Deployment counts pods as available that are not any more. */
+  withOldAvailability?: () => Snapshot[];
 }
 
 /** The known reason why the cluster is in none of the states that the model allows, or `null`. */
@@ -49,9 +60,13 @@ export function explainDifference(seen: Snapshot, allowed: Snapshot[], facts: Fa
     allowed.some((model) => model.join('\n') === before.join('\n'))
   )
     return 'late-taint';
-  if (facts.oneByOne?.().some((model) => model.join('\n') === seen.join('\n'))) return 'one-by-one';
+  const isOneOf = (states?: () => Snapshot[]) =>
+    states?.().some((model) => model.join('\n') === seen.join('\n')) ?? false;
+  if (isOneOf(facts.oneByOne)) return 'one-by-one';
+  if (isOneOf(facts.withEarlyQuota)) return 'early-quota';
+  if (isOneOf(facts.withOldAvailability)) return 'old-availability';
   // What follows from the number of pods is different as well.
-  const isTotal = (line: string) => /^(PodDisruptionBudget|Service)\//.test(line);
+  const isTotal = (line: string) => /^(PodDisruptionBudget|Service)\/|^Deployment\/\S+ version /.test(line);
   const isTwice = (line: string) => facts.replacedTwice.has(/^pod StatefulSet\/(\S+)/.exec(line)?.[1] ?? '');
   if (facts.replacedTwice.size > 0 && isSame((line) => isTotal(line) || isTwice(line)))
     return 'replaced-twice';

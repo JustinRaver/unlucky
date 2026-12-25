@@ -9,9 +9,10 @@ import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
 import type { State } from '../src/model/state.ts';
 import { compileWorld, type World } from '../src/model/world.ts';
-import { ApiError } from '../src/replay/api.ts';
+import { ApiError, type KubeObject } from '../src/replay/api.ts';
 import { KwokCluster } from '../src/replay/cluster.ts';
 import { Driver, observe } from '../src/replay/driver.ts';
+import { MARK } from '../src/replay/stages.ts';
 import { endpointsOf, type Everything } from '../src/replay/unfinished.ts';
 import { clusterNode, clusterObjects, versionMarks, pausedDeployments } from '../src/replay/objects.ts';
 import {
@@ -22,7 +23,7 @@ import {
 } from '../src/replay/snapshot.ts';
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
 import { explainDifference, type Known } from './known.ts';
-import { endpointLine, Reference } from './reference.ts';
+import { endpointLine, Reference, sizeLine } from './reference.ts';
 
 /** After these a workload can have another size; an autoscaler goes back to the size from the manifest at a rollout. */
 const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-rollout']);
@@ -32,6 +33,15 @@ const CHANGES_SIZE: ReadonlySet<string> = new Set(['scale', 'rollout', 'bad-roll
  * ready node Kubernetes stops its evictions. This node stands for the others; no pod of a case may go there.
  */
 const OUTSIDER = { ...defaultNodes(1, 1)[0]!, name: 'outsider', invented: false };
+
+/** What decides about new pods has to be there before the first one. */
+const ADMISSION_KINDS: ReadonlySet<string> = new Set([
+  'Namespace',
+  'PriorityClass',
+  'RuntimeClass',
+  'LimitRange',
+  'ResourceQuota',
+]);
 
 const MAX_MODEL_STATES = 300_000;
 
@@ -95,7 +105,7 @@ class Running {
         races,
       };
       const nodes = [...manifests.nodes, OUTSIDER];
-      return new Reference(new Stepper(compileWorld(manifests, nodes, options)), MAX_MODEL_STATES);
+      return new Reference(new Stepper(compileWorld(manifests, nodes, options)), MAX_MODEL_STATES, true);
     };
     this.reference = make(true);
     this.strict = make(false);
@@ -108,7 +118,11 @@ class Running {
   /** Returns false when the cluster is in a state that the model does not allow. */
   compare(everything: Everything, step: string): boolean {
     const observed = observe(everything, this.namespaces);
-    const seen = [...snapshotOfCluster(this.world, observed), ...this.#endpointLines(everything)].sort();
+    const seen = [
+      ...snapshotOfCluster(this.world, observed),
+      ...this.#endpointLines(everything),
+      ...this.#sizeLines(observed.replicaSets),
+    ].sort();
     this.strictHeld = this.strictHolds;
     if (this.strictHolds) {
       const before = this.strict.possible;
@@ -134,13 +148,18 @@ class Running {
   explain(replacedTwice: ReadonlySet<string>): Known | null {
     const { seen, allowed, everything } = this.#failed!;
     const oldBudgets = oldBudgetsOf(this.world, everything);
+    const { last } = this;
+    const again = (settle: (before: State[], event: ClusterEvent) => Snapshot[] | null) => () =>
+      (last && settle(last.before, last.event)) ?? [];
     return explainDifference(seen, allowed, {
       oldBudgets,
       withOldBudgets: this.#withOldBudgets(oldBudgets),
       exceedsQuota: this.#exceedsQuota(everything),
       replacedTwice,
       placedAfterTaint: this.#placedAfterTaint(everything),
-      oneByOne: () => (this.last && this.reference.settleOneByOne(this.last.before, this.last.event)) ?? [],
+      oneByOne: again((before, event) => this.reference.settleOneByOne(before, event)),
+      withEarlyQuota: again((before, event) => this.reference.settleWithEarlyQuota(before, event)),
+      withOldAvailability: again((before, event) => this.reference.settleWithOldAvailability(before, event)),
     });
   }
 
@@ -176,6 +195,20 @@ class Running {
     return this.world.services.map(({ spec }) => {
       const ready = endpointsOf(endpointSlices, spec).filter(({ conditions }) => conditions.ready);
       return endpointLine(spec.name, ready.length);
+    });
+  }
+
+  #sizeLines(replicaSets: KubeObject[]): string[] {
+    return replicaSets.flatMap(({ metadata, spec }) => {
+      const size = Number(spec?.replicas);
+      const owner = metadata.ownerReferences?.[0]?.name;
+      const own = this.world.workloads.find(
+        ({ spec: { kind, name, namespace } }) =>
+          kind === 'Deployment' && name === owner && namespace === metadata.namespace,
+      );
+      if (!own || size === 0) return [];
+      const { metadata: marks } = spec!.template as KubeObject;
+      return sizeLine(own.spec.title, Number(marks.annotations?.[MARK.revision] ?? 0), size);
     });
   }
 
@@ -215,24 +248,27 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
   for (const node of [...own, OUTSIDER]) await api.create(clusterNode(node));
   // A new node has a taint until it is ready, and a scheduler that sees the taint makes other choices.
   await driver.untilQuiet();
-  await Promise.all(
-    all.map(async (running) => {
-      for (const object of clusterObjects([running.case.file])) {
-        if (object.kind === 'Node') continue;
-        const { name, namespace = '' } = object.metadata;
-        await api.create(object, namespace).catch((error: unknown) => {
-          // A controller tries again when the API server refuses a pod (403 for a quota, 422 for a request above the
-          // limit); a Pod without a controller just does not exist.
-          const isRefused =
-            object.kind === 'Pod' && error instanceof ApiError && [403, 422].includes(error.status);
-          if (!isRefused) throw error;
-          running.reference.refuse(name);
-          running.strict.refuse(name);
-        });
-        if (object.kind === 'Namespace') await untilServiceAccount(cluster, name);
-      }
-    }),
-  );
+  const createAll = async (running: Running, isWanted: (kind: string) => boolean) => {
+    for (const object of clusterObjects([running.case.file])) {
+      if (object.kind === 'Node' || !isWanted(object.kind!)) continue;
+      const { name, namespace = '' } = object.metadata;
+      await api.create(object, namespace).catch((error: unknown) => {
+        // A controller tries again when the API server refuses a pod (403 for a quota, 422 for a request above the
+        // limit); a Pod without a controller just does not exist.
+        const isRefused =
+          object.kind === 'Pod' && error instanceof ApiError && [403, 422].includes(error.status);
+        if (!isRefused) throw error;
+        running.reference.refuse(name);
+        running.strict.refuse(name);
+      });
+      if (object.kind === 'Namespace') await untilServiceAccount(cluster, name);
+    }
+  };
+  // The API server lets every pod in until the controller has written the limits into the status of a new quota.
+  const isFirst = (kind: string) => ADMISSION_KINDS.has(kind);
+  await Promise.all(all.map((running) => createAll(running, isFirst)));
+  await driver.untilQuiet();
+  await Promise.all(all.map((running) => createAll(running, (kind) => !isFirst(kind))));
   await driver.untilQuiet();
   await driver.pause(batch.flatMap(({ file }) => pausedDeployments([file])));
   let everything = await compareAll(driver, all, () => 'the start');

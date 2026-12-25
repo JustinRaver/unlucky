@@ -189,20 +189,26 @@ export class Stepper {
 
   /** How many pods the controller of the workload still has to create. */
   missingPods(state: State, workload: ModelWorkload): number {
+    return this.missingOf(state, workload).reduce((sum, amount) => sum + amount, 0);
+  }
+
+  /** The same for each owner of pods that has to create some; each ReplicaSet of a Deployment is one. */
+  missingOf(state: State, workload: ModelWorkload): number[] {
     const at = this.offset(workload);
     const { kind } = workload.spec;
     if (kind === 'Deployment' || kind === 'ReplicaSet') {
-      let missing = 0;
+      const missing: number[] = [];
       for (let revision = 0; revision < this.world.revisions; revision++) {
         const active = this.activeCount(state, kindOf(workload, revision));
-        missing += Math.max(0, state.head[at + Word.Spec + revision]! - active);
+        const wanted = state.head[at + Word.Spec + revision]!;
+        if (wanted > active) missing.push(wanted - active);
       }
       return missing;
     }
     const wanted = kind === 'DaemonSet' ? this.world.nodes.length : state.head[at + Word.Replicas]!;
     let existing = 0;
     for (let i = 0; i < state.count; i++) if (this.workloadOf(state.pods[i]!) === workload) existing++;
-    return Math.max(0, wanted - existing);
+    return wanted > existing ? [wanted - existing] : [];
   }
 
   /** A pod that is overdue on a dead node does not count: pkg/quota/v1/evaluator/core/pods.go QuotaV1Pod */
@@ -218,6 +224,17 @@ export class Stepper {
       if (!overdue) used += this.workloadOf(pod).requests[resource]!;
     }
     return used;
+  }
+
+  /** For each revision of a Deployment the pods that its ReplicaSet reports as available. */
+  availablePods(state: State, workload: ModelWorkload): number[] {
+    const available = new Array<number>(this.world.revisions).fill(0);
+    for (let i = 0; i < state.count; i++) {
+      const pod = state.pods[i]!;
+      if (this.workloadOf(pod) !== workload || this.codec.phase(pod) !== Phase.Available) continue;
+      available[this.world.kinds[this.codec.kind(pod)]!.revision]!++;
+    }
+    return available;
   }
 
   /** Pods of one revision that are not terminating. */

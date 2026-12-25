@@ -158,11 +158,13 @@ export function unreachableToleration(tolerations: Toleration[]): Toleration | u
 }
 
 function staleQuota(
-  { metadata, status }: KubeObject,
+  { metadata, spec, status }: KubeObject,
   { pods }: Everything,
   silentNodes: ReadonlySet<string>,
 ): string | null {
   const { used, hard } = (status ?? {}) as { used?: Record<string, string>; hard?: Record<string, string> };
+  // The API server enforces only the limits that the status repeats.
+  if (spec?.hard && !hard) return 'has no limits in its status yet';
   if (used?.pods === undefined || hard?.pods === undefined) return null;
   const own = pods.filter((pod) => pod.metadata.namespace === metadata.namespace);
   const counted = own.filter(
