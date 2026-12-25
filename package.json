@@ -1,6 +1,6 @@
 {
   "name": "unlucky",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Finds the shortest sequence of ordinary events that takes your Kubernetes service down, and proves it on a real control plane.",
   "license": "MIT",
   "type": "module",

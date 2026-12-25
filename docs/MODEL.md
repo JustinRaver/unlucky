@@ -128,8 +128,6 @@ unlucky prints a note for each field in your manifests that it does not know. By
 server, controller manager and scheduler through [kwok](https://kwok.sigs.k8s.io), waits after every event until
 the control plane is idle, and checks that the real state is one of those that the model allows.
 
-@@CONF@@
-
 ### Known differences
 
 The comparison counts a case here only when everything that the difference cannot cause is the same as in the model.
@@ -184,4 +182,4 @@ cannot repeat the story, and does not count that as a difference:
 - a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 
 `node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
-the real control plane. @@REPLAY@@
+the real control plane.

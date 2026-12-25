@@ -157,7 +157,7 @@ export class Explainer {
       }
       if (isPlaceable) return;
       const parts = [...answers].map(([text, nodes]) => {
-        if (nodes.length === world.nodes.length && nodes.length > 1) return `every node ${text}`;
+        if (nodes.length === world.nodes.length && nodes.length > 1) return ofEveryNode(text);
         return `${shortList(nodes)} ${nodes.length === 1 ? text : plural(text)}`;
       });
       const who =
@@ -298,6 +298,14 @@ function shortList(names: string[]): string {
   return names.length > 4
     ? `${count(names.length, 'node')} (${names.slice(0, 2).join(', ')}, …)`
     : listOf(names);
+}
+
+/** "every node does not have a disk" would be hard to read. */
+function ofEveryNode(text: string): string {
+  if (text.startsWith('does not have ')) return text.replace('does not have', 'no node has');
+  if (text.startsWith('is not ')) return text.replace('is not', 'no node is');
+  if (text.startsWith('has no ')) return text.replace('has no', 'no node has the');
+  return `every node ${text}`;
 }
 
 function plural(text: string): string {

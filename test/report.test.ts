@@ -136,7 +136,7 @@ test('a story says before what its next event has to come', () => {
 test('a pod that cannot be placed names the label or the taint that decides', () => {
   const nodes = parseClusterFile('nodes: [{name: a}, {name: b, taints: ["gpu=yes:NoSchedule"]}]', 'cluster');
   const selected = run([workload('web', {}, { nodeSelector: { disk: 'ssd' } })], {}, nodes);
-  assert.match(selected.findings[0]!.why.join(), /every node does not have disk=ssd/);
+  assert.match(selected.findings[0]!.why.join(), /no node has disk=ssd, which its node selector/);
   const constraint = {
     maxSkew: 1,
     topologyKey: 'rack',
@@ -155,7 +155,7 @@ test('the call for browsers gives the report and the text of the command line', 
   assert.equal(report.verdict, 'broken');
   assert.equal(report.bounds.nodes, 2);
   assert.ok(report.fixes);
-  assert.match(text, /with cpu 4 each/);
+  assert.match(flat(text), /with cpu 4 each/);
   assert.equal(analyse(objects, { cluster: 'nodes: [{name: x}]' }).report.bounds.nodes, 1);
   assert.throws(() => analyse('kind: ['), InputError);
 });

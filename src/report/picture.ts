@@ -49,14 +49,14 @@ function draw(stepper: Stepper, state: State, numbers: number[]): Picture {
     pods: numbers.map((id, index) => {
       const pod = state.pods[index]!;
       const { workload, revision, ordinal } = world.kinds[codec.kind(pod)]!;
-      const { kind, name } = world.workloads[workload]!.spec;
+      const { kind, title } = world.workloads[workload]!.spec;
       const phase = codec.phase(pod);
       const node = phase === Phase.Unscheduled ? null : codec.node(pod);
       const isLost = node !== null && (flagsOf(node) & NodeFlag.Down) !== 0;
       return {
         id,
-        workload: name,
-        name: kind === 'StatefulSet' ? `${name}-${ordinal}` : name,
+        workload: title,
+        name: kind === 'StatefulSet' ? `${title}-${ordinal}` : title,
         version: revision + 1,
         node,
         state: isLost ? 'lost' : describePhase(phase),
