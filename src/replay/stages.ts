@@ -104,7 +104,7 @@ export function kubeletStages(gated: boolean): object[] {
 /** The waits of the real defaults, 40 seconds and 5 minutes, only make a replay slow. */
 export const UNREACHABLE_SECONDS = 2;
 /** After this time without a sign of life the node controller marks a node; kwok sends one four times as often. */
-const SILENCE_SECONDS = 24;
+export const SILENCE_SECONDS = 24;
 
 /** The replay steers the scheduler with a preferred node; with this weight no other score can win over it. */
 export const SCHEDULER_CONFIG = JSON.stringify({

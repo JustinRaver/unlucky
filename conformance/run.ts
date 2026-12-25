@@ -59,8 +59,16 @@ class Running {
    */
   exceedsQuota = false;
 
+  /**
+   * Known difference: the StatefulSet controller deletes pods by name, without their UID. When its cache still
+   * shows the old pod, it deletes the new one that has just taken the name, and that pod starts once more.
+   * https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go
+   */
+  replacesTwice = false;
+  stepBegan = new Date();
+
   get verdictOnDifference(): Outcome {
-    return this.hasOldBudget || this.exceedsQuota ? 'known' : 'different';
+    return this.hasOldBudget || this.exceedsQuota || this.replacesTwice ? 'known' : 'different';
   }
 
   constructor(own: Case) {
@@ -155,6 +163,7 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
     const active = all.filter((running) => running.outcome === null && step < running.case.events.length);
     if (active.length === 0) break;
     const last = everything;
+    for (const running of active) running.stepBegan = new Date();
     await Promise.all(
       active.map((running) => applyEvent(cluster, driver, running, running.case.events[step]!, last)),
     );
@@ -227,6 +236,8 @@ async function compareAll(
 }
 
 async function conclude(driver: Driver, one: Running): Promise<void> {
+  // Pods of other controllers never use a name again, so this can only be a pod of a StatefulSet.
+  one.replacesTwice = (await driver.replacedTwice(one.case.namespace, one.stepBegan)).length > 0;
   one.outcome = one.verdictOnDifference;
   if (one.outcome !== 'different') return;
   const history = await driver.history(one.case.namespace);
@@ -325,6 +336,8 @@ async function main(): Promise<number> {
   await Promise.all(workers);
   results.sort((a, b) => a.case.seed - b.case.seed);
   const amount = (outcome: Outcome) => results.filter((running) => running.outcome === outcome).length;
+  const known = (reason: 'hasOldBudget' | 'exceedsQuota' | 'replacesTwice') =>
+    results.filter((running) => running.outcome === 'known' && running[reason]).length;
   for (const { report, outcome } of results) if (outcome === 'different') console.log(`${report}\n`);
   for (const error of errors) console.log(`error in ${error}\n`);
   const compared = results.reduce((sum, running) => sum + running.compared, 0);
@@ -336,7 +349,8 @@ async function main(): Promise<number> {
   console.log(
     `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
-      `${amount('known')} show a known difference (${results.filter((running) => running.outcome === 'known' && running.exceedsQuota).length} a quota that let in too many pods), ` +
+      `${amount('known')} show a known difference (${known('hasOldBudget')} an old budget status, ` +
+      `${known('exceedsQuota')} a quota that let in too many pods, ${known('replacesTwice')} a pod replaced twice), ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
   );

@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
-import { MARK } from './stages.ts';
+import { MARK, SILENCE_SECONDS } from './stages.ts';
 import { type Everything, lostNodes, refusedOwners, unfinishedWork } from './unfinished.ts';
 
 const QUIET_MS = 150;
@@ -13,7 +13,7 @@ interface ClusterMessage {
   eventTime: string | null;
   reason: string;
   message: string;
-  involvedObject: { kind: string; name: string };
+  involvedObject: { kind: string; name: string; uid: string };
 }
 
 /** Does to a real cluster what the events of the model mean, and says when the cluster is done with it. */
@@ -73,7 +73,9 @@ export class Driver {
   }
 
   async #untilIdle(): Promise<Everything> {
-    const end = Date.now() + this.#limitMs;
+    // The node controller first has to wait for the signs of life that do not come.
+    const silence = this.#silent.size > 0 ? SILENCE_SECONDS * 1000 : 0;
+    const end = Date.now() + this.#limitMs + silence;
     let reason = '';
     while (Date.now() < end) {
       const before = await this.#cluster.activity();
@@ -98,7 +100,19 @@ export class Driver {
         await delay(POLL_MS);
       }
     }
-    throw new Error(`the cluster did not settle within ${this.#limitMs / 1000} s: ${reason}`);
+    const silent = await Promise.all([...this.#silent].map((node) => this.#describeNode(node)));
+    throw new Error(
+      [`the cluster did not settle within ${this.#limitMs / 1000} s: ${reason}`, ...silent].join('\n'),
+    );
+  }
+
+  async #describeNode(name: string): Promise<string> {
+    const { api } = this.#cluster;
+    const { spec, status } = (await api.request('GET', `/api/v1/nodes/${name}`)) as KubeObject;
+    const lease = (await api.request('GET', leasePath(name))) as KubeObject;
+    const ready = (status?.conditions as { type: string }[]).find(({ type }) => type === 'Ready');
+    const now = new Date().toISOString();
+    return `${name} at ${now}: ${JSON.stringify({ taints: spec?.taints, ready, lease: lease.spec })}`;
   }
 
   /** What the controllers say that they did, oldest first. */
@@ -110,6 +124,18 @@ export class Driver {
         return `${eventTime ?? metadata.creationTimestamp} ${kind}/${name} ${reason}: ${message}`;
       })
       .sort();
+  }
+
+  /** Names of pods of which the scheduler placed two or more, one after the other, since a moment. */
+  async replacedTwice(namespace: string, since: Date): Promise<string[]> {
+    const placed = new Map<string, Set<string>>();
+    for (const event of await this.#cluster.api.list('Event', namespace)) {
+      const { eventTime, reason, involvedObject } = event as unknown as ClusterMessage;
+      if (reason !== 'Scheduled' || !eventTime || new Date(eventTime) < since) continue;
+      const uids = placed.get(involvedObject.name) ?? new Set();
+      placed.set(involvedObject.name, uids.add(involvedObject.uid));
+    }
+    return [...placed].filter(([, uids]) => uids.size > 1).map(([name]) => name);
   }
 
   /** Waits until the scheduler looks again at the pods that it gave up on; see `schedulerRetries`. */
@@ -201,9 +227,8 @@ export class Driver {
 
   /** kwok sends no sign of life for a node while somebody else holds its lease. */
   async #holdLease(node: string, holderIdentity: string | null, leaseDurationSeconds: number): Promise<void> {
-    const path = `/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/${node}`;
     const patch = { spec: { holderIdentity, leaseDurationSeconds } };
-    await this.#cluster.api.request('PATCH', path, patch, 'application/merge-patch+json');
+    await this.#cluster.api.request('PATCH', leasePath(node), patch, 'application/merge-patch+json');
   }
 
   async #setNodeReady(node: string): Promise<void> {
@@ -217,6 +242,10 @@ export class Driver {
     };
     await this.#cluster.api.patch('Node', '', node, { status: { conditions: [condition] } }, 'status');
   }
+}
+
+function leasePath(node: string): string {
+  return `/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/${node}`;
 }
 
 function podNames({ pods }: Everything): string {
