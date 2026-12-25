@@ -1,0 +1,7 @@
+title: A PodDisruptionBudget does not limit a rollout
+source: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#pod-disruption-budgets
+flags: --allow rollout
+expect:
+  kind: outage
+  object: Service/web
+  events: 1

@@ -1,0 +1,7 @@
+title: Required anti-affinity with as many replicas as nodes leaves no node for the new version
+source: https://github.com/kubernetes/kubernetes/issues/116891
+flags: --allow rollout,drain
+expect:
+  kind: stuck-rollout
+  object: Deployment/web
+  events: 1

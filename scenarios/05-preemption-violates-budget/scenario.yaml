@@ -1,0 +1,8 @@
+title: Preemption deletes pods although a PodDisruptionBudget forbids it
+source: https://github.com/kubernetes/kubernetes/issues/91492
+flags: --allow scale-up --nodes 2 --cpu 2
+expect:
+  kind: outage
+  object: Service/web
+  events: 1
+leaves: Deployment/render

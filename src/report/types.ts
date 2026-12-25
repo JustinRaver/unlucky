@@ -79,5 +79,14 @@ export interface StoryStep {
   event: boolean;
   text: string;
   /** Services whose number of ready pods changes. */
-  effects: { service: string; before: number; after: number; wanted: number }[];
+  effects: Effect[];
+}
+
+export interface Effect {
+  service: string;
+  /** Ready pods and wanted pods before the step. */
+  before: number;
+  wantedBefore: number;
+  after: number;
+  wantedAfter: number;
 }

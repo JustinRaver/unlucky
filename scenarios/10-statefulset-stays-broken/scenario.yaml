@@ -1,0 +1,7 @@
+title: A StatefulSet does not recover from a broken version, even when it is reverted
+source: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback
+flags: --allow bad-rollout
+expect:
+  kind: stuck-rollout
+  object: StatefulSet/db
+  events: 1

@@ -1,0 +1,249 @@
+import { budgetStatus, Eviction, judgeEviction } from '../model/disruption.ts';
+import { hasBrokenTarget, hasWantedState } from '../model/goals.ts';
+import { Refusal } from '../model/scheduler.ts';
+import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
+import type { Stepper } from '../model/stepper.ts';
+import { isExternal } from '../model/steps.ts';
+import { kindOf, type ModelBudget, type ModelService, type ModelWorkload } from '../model/world.ts';
+import { count, listOf, Narrator } from './words.ts';
+
+const REFUSALS: Record<Refusal, string> = {
+  [Refusal.None]: 'would take it',
+  [Refusal.NodeRule]: 'does not match its node selector, node affinity or tolerations',
+  [Refusal.Cordoned]: 'is cordoned',
+  [Refusal.NotReady]: 'is not ready',
+  [Refusal.Room]: 'has no room for its requests',
+  [Refusal.Spread]: 'would break its topology spread constraint',
+  [Refusal.Affinity]: 'has none of the pods that its pod affinity requires',
+  [Refusal.AntiAffinity]: 'is refused by required pod anti-affinity',
+};
+
+/** Says what blocks what in a state. */
+export class Explainer {
+  readonly #stepper: Stepper;
+  readonly #narrator: Narrator;
+
+  constructor(stepper: Stepper) {
+    this.#stepper = stepper;
+    this.#narrator = new Narrator(stepper);
+  }
+
+  /** Follows the steps that happen by themselves until nothing moves any more, or until it goes in circles. */
+  settle(start: State): State {
+    const stepper = this.#stepper;
+    const { filter } = stepper;
+    stepper.filter = { events: false, controllersFirst: true, preferredNodes: true };
+    const seen = new Set<string>();
+    let state = start;
+    for (;;) {
+      const key = `${state.head.join()}|${state.pods.subarray(0, state.count).join()}`;
+      if (seen.has(key)) break;
+      seen.add(key);
+      stepper.current.copyFrom(state);
+      let next: State | null = null;
+      stepper.expand((step) => {
+        if (next || isExternal(step)) return;
+        next = stepper.newState();
+        next.copyFrom(stepper.next);
+        next.sortPods();
+      });
+      if (!next) break;
+      state = next;
+    }
+    stepper.filter = filter;
+    return state;
+  }
+
+  whyDrainsAreStuck(state: State): string[] {
+    const { world, codec } = this.#stepper;
+    const reasons: string[] = [];
+    world.nodes.forEach((node, n) => {
+      if (!(state.head[codec.layout.node + n]! & NodeFlag.Draining)) return;
+      this.#eachGroup(state, (pod, amount) => {
+        const phase = codec.phase(pod);
+        if (codec.node(pod) !== n || phase === Phase.Unscheduled) return;
+        if (this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet') return;
+        const who = this.#narrator.podName(state, pod);
+        if (phase === Phase.Terminating) {
+          reasons.push(`${who} never stops, because ${node.name} does not run`);
+          return;
+        }
+        const budgets = world.budgetsOfKind[codec.kind(pod)]!.map((index) => world.budgets[index]!);
+        const verdict = this.#judge(state, phase, budgets);
+        if (verdict < Eviction.Refused) return;
+        const whom = amount === 1 ? who : `any of the ${amount} pods of ${this.#ownerOf(pod)}`;
+        reasons.push(
+          `The drain of ${node.name} cannot evict ${whom}: ${this.#refusal(state, budgets, verdict)}.`,
+        );
+      });
+    });
+    for (const budget of world.budgets) reasons.push(...this.#unhealthyPods(state, budget));
+    return [...new Set(reasons)];
+  }
+
+  whyWorkloadIsStuck(state: State, workload: ModelWorkload): string[] {
+    const { world, codec } = this.#stepper;
+    const reasons = this.whyPodsWait(state, (kind) => world.kinds[kind]!.workload === workload.index);
+    const at = codec.offset(workload);
+    const wanted = this.#narrator.wantedReplicas(state, workload);
+    const target = state.head[at + Word.Target]!;
+    const { spec } = workload;
+    let existing = 0;
+    const lost: string[] = [];
+    const broken: string[] = [];
+    this.#eachGroup(state, (pod, amount) => {
+      if (this.#stepper.workloadOf(pod) !== workload) return;
+      existing += amount;
+      const node = codec.phase(pod) === Phase.Unscheduled ? -1 : codec.node(pod);
+      const isDown = node >= 0 && (state.head[codec.layout.node + node]! & NodeFlag.Down) !== 0;
+      const who = this.#narrator.podName(state, pod);
+      if (isDown) lost.push(`${who} is still on ${world.nodes[node]!.name}, which does not run`);
+      else if (codec.phase(pod) === Phase.Unready && this.#stepper.isBroken(state, pod)) {
+        broken.push(`${who} runs a version that never becomes ready`);
+      }
+    });
+    reasons.push(...[...new Set([...lost, ...broken])].map((text) => `${capitalize(text)}.`));
+    if (spec.kind === 'Pod' && existing === 0) {
+      reasons.push(`Pod/${spec.name} has no controller, so nothing creates it again.`);
+    } else if (spec.kind === 'StatefulSet' && broken.length > 0) {
+      reasons.push(
+        `The StatefulSet controller waits until this pod is ready and does not replace it, also after the revert; somebody has to delete it by hand.`,
+      );
+    } else if (existing < wanted) {
+      reasons.push(...this.#whyFewer(state, workload, wanted - existing));
+    } else if (spec.kind === 'Deployment' && this.#hasOldPods(state, workload, target)) {
+      reasons.push(
+        `Deployment/${spec.name} may not delete an old pod before a new one is ready (${this.#narrator.limits(state, workload)}).`,
+      );
+    }
+    if (reasons.length === 0 && !hasWantedState(this.#stepper, state, workload)) {
+      reasons.push(
+        hasBrokenTarget(this.#stepper, state, workload)
+          ? `${spec.kind}/${spec.name} is on a broken version.`
+          : `No controller has anything left to do, but ${spec.kind}/${spec.name} does not have its wanted state.`,
+      );
+    }
+    return reasons;
+  }
+
+  /** What the pods of a service that are not ready wait for. */
+  whyServiceIsDown(state: State, service: ModelService): string[] {
+    return this.whyPodsWait(state, (kind) => service.kinds[kind] === 1);
+  }
+
+  /** For pods without a node: what every node says. */
+  whyPodsWait(state: State, isMeant: (kind: number) => boolean): string[] {
+    const { world, codec, scheduler } = this.#stepper;
+    const reasons: string[] = [];
+    this.#eachGroup(state, (pod, amount) => {
+      const kind = codec.kind(pod);
+      if (codec.phase(pod) !== Phase.Unscheduled || !isMeant(kind)) return;
+      scheduler.prepare(state, kind);
+      const answers = new Map<Refusal, string[]>();
+      for (let node = 0; node < world.nodes.length; node++) {
+        const answer = scheduler.refusal(state, node);
+        answers.set(answer, [...(answers.get(answer) ?? []), world.nodes[node]!.name]);
+      }
+      if (answers.has(Refusal.None)) return;
+      const parts = [...answers].map(([answer, nodes]) => {
+        const text = REFUSALS[answer];
+        return `${shortList(nodes)} ${nodes.length === 1 ? text : plural(text)}`;
+      });
+      const who =
+        amount === 1
+          ? this.#narrator.podName(state, pod)
+          : `${count(amount, 'pod')} of ${this.#ownerOf(pod)}`;
+      reasons.push(`${capitalize(who)} cannot be placed: ${parts.join('; ')}.`);
+    });
+    return reasons;
+  }
+
+  #judge(state: State, phase: number, budgets: ModelBudget[]): Eviction {
+    this.#stepper.current.copyFrom(state);
+    return judgeEviction(phase, budgets, (budget) => this.#stepper.budgetSeen(budget));
+  }
+
+  #refusal(state: State, budgets: ModelBudget[], verdict: Eviction): string {
+    const { world, codec } = this.#stepper;
+    if (verdict === Eviction.TwoBudgets) {
+      const names = budgets.map((budget) => `PodDisruptionBudget/${budget.spec.name}`);
+      return `${listOf(names)} select it, and the eviction API answers with error 500 when more than one does`;
+    }
+    const [budget] = budgets;
+    const { currentHealthy, desiredHealthy } = budgetStatus(world, codec, state, budget!);
+    return (
+      `PodDisruptionBudget/${budget!.spec.name} allows no eviction, because it wants ${desiredHealthy} healthy ` +
+      `${desiredHealthy === 1 ? 'pod' : 'pods'} to stay and there ${currentHealthy === 1 ? 'is' : 'are'} ${currentHealthy}`
+    );
+  }
+
+  /** Why the number of healthy pods of a budget does not go up again. */
+  #unhealthyPods(state: State, budget: ModelBudget): string[] {
+    const { world, codec } = this.#stepper;
+    const { currentHealthy, desiredHealthy } = budgetStatus(world, codec, state, budget);
+    if (currentHealthy > desiredHealthy) return [];
+    const reasons = this.whyPodsWait(state, (kind) => budget.kinds[kind] === 1);
+    this.#eachGroup(state, (pod) => {
+      if (budget.kinds[codec.kind(pod)] === 0 || !this.#stepper.isBroken(state, pod)) return;
+      if (codec.phase(pod) !== Phase.Unready) return;
+      reasons.push(
+        `${capitalize(this.#narrator.podName(state, pod))} on ${world.nodes[codec.node(pod)]!.name} never becomes ready, and with ` +
+          `unhealthyPodEvictionPolicy ${budget.spec.alwaysAllowUnhealthy ? 'AlwaysAllow' : 'IfHealthyBudget'} ` +
+          `it ${budget.spec.alwaysAllowUnhealthy ? 'may be evicted' : 'may be evicted only while enough other pods are healthy'}.`,
+      );
+    });
+    return reasons;
+  }
+
+  #whyFewer(state: State, workload: ModelWorkload, missing: number): string[] {
+    const { spec, rejectedByQuota } = workload;
+    const name = `${spec.kind}/${spec.name}`;
+    if (rejectedByQuota) {
+      return [
+        `A ResourceQuota limits ${rejectedByQuota}, but the pods of ${name} do not request any, so the API server rejects them.`,
+      ];
+    }
+    if (workload.quotas.length > 0 && this.#stepper.quotaRoom(state, workload) === 0) {
+      const names = workload.quotas.map((quota) => `ResourceQuota/${quota.spec.name}`);
+      return [`${listOf(names)} is used up, so ${count(missing, 'pod')} of ${name} cannot be created.`];
+    }
+    return [];
+  }
+
+  #hasOldPods(state: State, workload: ModelWorkload, target: number): boolean {
+    const { world, codec } = this.#stepper;
+    for (let revision = 0; revision < world.revisions; revision++) {
+      if (revision === target) continue;
+      const kind = kindOf(workload, revision);
+      for (let i = 0; i < state.count; i++) if (codec.kind(state.pods[i]!) === kind) return true;
+    }
+    return false;
+  }
+
+  #ownerOf(pod: number): string {
+    return this.#stepper.workloadOf(pod).spec.name;
+  }
+
+  #eachGroup(state: State, visit: (pod: number, amount: number) => void): void {
+    const amounts = new Map<number, number>();
+    for (let i = 0; i < state.count; i++) amounts.set(state.pods[i]!, (amounts.get(state.pods[i]!) ?? 0) + 1);
+    amounts.forEach((amount, pod) => visit(pod, amount));
+  }
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function shortList(names: string[]): string {
+  return names.length > 4
+    ? `${count(names.length, 'node')} (${names.slice(0, 2).join(', ')}, …)`
+    : listOf(names);
+}
+
+function plural(text: string): string {
+  return text
+    .replace(/^is /, 'are ')
+    .replace(/^has /, 'have ')
+    .replace(/^does /, 'do ');
+}

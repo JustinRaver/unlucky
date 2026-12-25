@@ -1,0 +1,7 @@
+title: The eviction API refuses a pod that two PodDisruptionBudgets select
+source: https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/registry/core/pod/storage/eviction.go
+flags: --allow drain
+expect:
+  kind: stuck-drain
+  object: PodDisruptionBudget/web
+  events: 1

@@ -1,0 +1,7 @@
+title: After a drain the cordoned node still counts for the topology spread, so the pod stays Pending
+source: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/#spread-constraint-definition
+flags: --allow drain --drained-nodes-leave
+expect:
+  kind: stuck-workload
+  object: Deployment/web
+  events: 1

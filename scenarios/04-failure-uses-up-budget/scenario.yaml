@@ -1,0 +1,7 @@
+title: A node failure does not ask a PodDisruptionBudget but uses it up, so the next drain waits
+source: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#pod-disruption-budgets
+flags: --allow node-failure,drain --nodes-stay-down
+expect:
+  kind: stuck-drain
+  object: PodDisruptionBudget/web
+  events: 2

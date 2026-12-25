@@ -1,0 +1,11 @@
+nodes:
+  - name: general
+    zone: a
+    cpu: 2
+    labels:
+      pool: general
+  - name: gpu
+    zone: a
+    cpu: 2
+    labels:
+      pool: gpu

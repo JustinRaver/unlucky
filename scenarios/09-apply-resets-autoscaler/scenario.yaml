@@ -1,0 +1,7 @@
+title: kubectl apply with a replicas field throws away the size that the autoscaler chose
+source: https://github.com/kubernetes/kubernetes/issues/25238
+flags: --allow rollout --min web=3
+expect:
+  kind: outage
+  object: Service/web
+  events: 1

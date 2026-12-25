@@ -1,0 +1,7 @@
+title: Pods that never become ready block a drain when unhealthyPodEvictionPolicy is IfHealthyBudget
+source: https://github.com/kubernetes/kubernetes/issues/72320
+flags: --allow bad-rollout,drain
+expect:
+  kind: stuck-drain
+  object: PodDisruptionBudget/web
+  events: 2

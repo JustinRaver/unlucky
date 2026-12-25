@@ -1,0 +1,7 @@
+title: 25 % of one pod is no pod for maxUnavailable, but with maxSurge 0 the controller takes one down
+source: https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/deployment/util/deployment_util.go
+flags: --allow rollout
+expect:
+  kind: outage
+  object: Service/web
+  events: 1

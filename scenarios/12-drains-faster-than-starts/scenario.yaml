@@ -1,0 +1,7 @@
+title: Drains one after the other are faster than the start of the pods
+source: https://tanzu.vmware.com/developer/
+flags: --allow drain --budget 3
+expect:
+  kind: outage
+  object: Service/web
+  events: 3

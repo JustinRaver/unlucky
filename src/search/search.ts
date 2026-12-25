@@ -30,13 +30,21 @@ export interface SearchLimits {
   stopAtFirst: boolean;
   /** Allow only these events, in this order. */
   script?: Step[];
+  /** Look for this property only, and stop after the layer that violates it. */
+  target?: Property;
+}
+
+export function isSameProperty(a: Property, b: Property): boolean {
+  if (a.kind === 'outage' && b.kind === 'outage') return a.service === b.service;
+  if (a.kind === 'stuck-workload' && b.kind === 'stuck-workload') return a.workload === b.workload;
+  return a.kind === b.kind;
 }
 
 export interface SearchResult {
   violations: Violation[];
   states: number;
   transitions: number;
-  /** False when `maxStates` ended the search early. */
+  /** False when `maxStates` ended the search early. A search that stops because it has its answer is complete. */
   complete: boolean;
   bytes: number;
   filter: StepFilter;
@@ -77,7 +85,10 @@ export class Search {
     this.#store = new StateStore(stepper.codec.layout.length, stepper.codec.maxWord);
     this.#goalCount = 1 + stepper.world.workloads.length;
     this.#goals = new Uint8Array(1024 * this.#goalCount);
-    this.#openServices = new Set(stepper.world.services.keys());
+    const { target } = limits;
+    this.#openServices = new Set(
+      target ? (target.kind === 'outage' ? [target.service] : []) : stepper.world.services.keys(),
+    );
   }
 
   run(initial: State[]): SearchResult {
@@ -92,10 +103,7 @@ export class Search {
     let complete = true;
     for (let events = 0; events <= this.#limits.maxEvents && complete; events++) {
       complete = this.#searchLayer(events);
-      if (this.#limits.stopAtFirst && this.#violations.length > 0) {
-        complete = false;
-        break;
-      }
+      if (this.#mayStop()) break;
       this.#queue = new IntList();
     }
     if (this.#limits.traps) this.#addTraps();
@@ -127,9 +135,14 @@ export class Search {
       if (this.#expanded[id]) continue;
       if (this.#store.size >= this.#limits.maxStates) return false;
       this.#expand(id, events);
-      if (this.#limits.stopAtFirst && this.#violations.length > 0) return true;
+      if (this.#mayStop()) return true;
     }
     return true;
+  }
+
+  #mayStop(): boolean {
+    const { stopAtFirst, target } = this.#limits;
+    return this.#violations.length > 0 && (stopAtFirst || target?.kind === 'outage');
   }
 
   #expand(id: number, events: number): void {
@@ -215,6 +228,7 @@ export class Search {
       if (first < 0) return;
       const property: Property =
         goal === 0 ? { kind: 'stuck-drain' } : { kind: 'stuck-workload', workload: goal - 1 };
+      if (this.#limits.target && !isSameProperty(property, this.#limits.target)) return;
       this.#violations.push({
         property,
         state: first,

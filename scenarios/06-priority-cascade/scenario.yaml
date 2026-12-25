@@ -1,0 +1,8 @@
+title: A new pod with a high priority pushes out a medium one, which pushes out production
+source: https://grafana.com/blog/2019/07/24/how-a-production-outage-was-caused-using-kubernetes-pod-priorities/
+flags: --allow scale-up --cluster cluster.yaml
+expect:
+  kind: outage
+  object: Service/ingester
+  events: 1
+leaves: Deployment/dev

@@ -1,0 +1,7 @@
+title: A quota without room for the surge pod stops a rollout
+source: https://github.com/kubernetes/kubernetes/issues/98656
+flags: --allow rollout
+expect:
+  kind: stuck-rollout
+  object: Deployment/web
+  events: 1

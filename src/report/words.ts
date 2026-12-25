@@ -6,7 +6,7 @@ import { preferredNodes } from '../model/scoring.ts';
 import { NodeFlag, Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
 import { isEvent, Step, STEP_NAMES } from '../model/steps.ts';
-import type { ModelWorkload } from '../model/world.ts';
+import type { ModelService, ModelWorkload } from '../model/world.ts';
 import type { TraceStep } from '../search/trace.ts';
 import type { StoryStep } from './types.ts';
 
@@ -62,11 +62,22 @@ export class Narrator {
       const from = readyEndpoints(this.#stepper, before, service);
       const to = readyEndpoints(this.#stepper, after, service);
       if (from === to) return [];
-      const wanted = this.#stepper.world.workloads
-        .filter((workload) => service.kinds[workload.firstKind] === 1)
-        .reduce((total, workload) => total + this.wantedReplicas(after, workload), 0);
-      return [{ service: service.spec.name, before: from, after: to, wanted }];
+      return [
+        {
+          service: service.spec.name,
+          before: from,
+          wantedBefore: this.#wantedPods(before, service),
+          after: to,
+          wantedAfter: this.#wantedPods(after, service),
+        },
+      ];
     });
+  }
+
+  #wantedPods(state: State, service: ModelService): number {
+    return this.#stepper.world.workloads
+      .filter((workload) => service.kinds[workload.firstKind] === 1)
+      .reduce((total, workload) => total + this.wantedReplicas(state, workload), 0);
   }
 
   wantedReplicas(state: State, workload: ModelWorkload): number {

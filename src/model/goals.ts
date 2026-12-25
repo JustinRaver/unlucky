@@ -15,9 +15,11 @@ export function readyEndpoints({ codec }: Stepper, state: State, service: ModelS
   return ready;
 }
 
+/** Nobody waits for the drain of a machine that never comes back: its Node object gets deleted. */
 export function isDraining({ world, codec }: Stepper, state: State): boolean {
   for (let node = 0; node < world.nodes.length; node++) {
-    if (state.head[codec.layout.node + node]! & NodeFlag.Draining) return true;
+    const flags = state.head[codec.layout.node + node]!;
+    if (flags & NodeFlag.Draining && (world.options.nodesReturn || !(flags & NodeFlag.Down))) return true;
   }
   return false;
 }

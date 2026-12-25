@@ -1,0 +1,7 @@
+title: A PodDisruptionBudget that allows no eviction blocks a drain for ever
+source: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+flags: --allow drain,rollout
+expect:
+  kind: stuck-drain
+  object: PodDisruptionBudget/web
+  events: 1
