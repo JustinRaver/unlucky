@@ -184,6 +184,4 @@ cannot repeat the story, and does not count that as a difference:
 - a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 
 `node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
-the real control plane. The last run took 240 random
-findings from seeds 24001 to 27078, which were never used while fixing: 234 were reproduced and 6 are named limits of the
-replay (4 races for a quota, 1 random order of a DaemonSet, 1 pod that names a deleted node).
+the real control plane. @@REPLAY@@

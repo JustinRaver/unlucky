@@ -142,11 +142,7 @@ cluster file. [docs/JSON.md](docs/JSON.md) describes the report.
 ## Evidence
 
 **Is every chain real?** `node bench/replay.ts` takes random manifests, lets the search find the smallest chains and
-repeats one of them on a control plane of Kubernetes v1.36.1. Of 240 random findings with all kinds of event, 234
-came true step by step. The other 6 cannot be repeated at will, and the replay says so: in 4 of them several
-controllers race for the last room of a quota, 1 depends on the random order in which a DaemonSet replaces its pods, and
-1 has pods that name a deleted node. Those are seeds 24001 to 27078; seeds below 24000 were used while fixing. This
-control plane is
+repeats one of them on a control plane of Kubernetes v1.36.1. @@REPLAY@@ This control plane is
 [kwok](https://kwok.sigs.k8s.io): the real API server, scheduler and controllers, but no containers. The replay also
 steers it to follow the story: it chooses among the nodes that the scheduler allows, and among equal pods that a
 controller may delete.
