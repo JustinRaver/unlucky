@@ -61,7 +61,7 @@ export function headline(finding: Finding): string {
   const takes = events === 0 ? 'It needs no event for this.' : `It takes ${count(events, 'ordinary event')}.`;
   switch (finding.kind) {
     case 'outage':
-      return `${name} can have ${ready} ready pods${minReady! > 1 ? ` (the minimum is ${minReady})` : ''}. ${takes}`;
+      return `${name} can have ${count(ready!, 'ready pod')}${minReady! > 1 ? ` (the minimum is ${minReady})` : ''}. ${takes}`;
     case 'stuck-drain':
       return `A drain${node ? ` of ${node}` : ''} can wait for ever on ${name}. ${takes}`;
     case 'stuck-rollout':

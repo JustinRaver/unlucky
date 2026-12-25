@@ -95,8 +95,13 @@ export class Reference {
           next.head[at + Word.Replicas] = event.replicas;
           if (workload!.spec.kind === 'ReplicaSet') next.head[at + Word.Spec] = event.replicas;
         });
-      case 'crash':
-        return [state];
+      case 'crash': {
+        const crashed = this.#steps(
+          state,
+          (step, pod) => step === Step.Crash && stepper.workloadOf(pod) === workload,
+        );
+        return crashed.length > 0 ? crashed : [state];
+      }
     }
   }
 

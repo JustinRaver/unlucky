@@ -71,14 +71,21 @@ export class Replay {
       const step = trace.steps[index]!;
       if (!isController(step.step)) await this.#steerDeletions(before, trace.steps.slice(index));
       await this.#act(before, step);
-      const next = trace.steps[index + 1];
-      const isAtRest = !next || !isController(next.step);
+      const isAtRest = this.#isAtRest(step.after);
       if (isAtRest) difference = await this.#compare(step.after);
       report({ text: narrator.tell(before, step).text, same: isAtRest ? difference === null : null });
       before = step.after;
     }
     if (difference) return { steps, difference, ending: '', reproduced: false };
     return { steps, difference, ...(await this.#ending()) };
+  }
+
+  /** Real controllers never stop half-way, so a state in which one still has work cannot be compared. */
+  #isAtRest(state: State): boolean {
+    const stepper = this.#stepper;
+    stepper.current.copyFrom(state);
+    stepper.expandControllers(() => {});
+    return stepper.steps === 0;
   }
 
   /** Creates the objects, and places and starts the pods as the first state of the trace says. */
@@ -401,7 +408,8 @@ export class Replay {
   async #unhappyWorkload(index: number): Promise<string | null> {
     const { world } = this.#stepper;
     const workload = world.workloads[index]!;
-    const observed = observe(await this.#driver.untilQuiet(), new Set([workload.spec.namespace]));
+    const everything = await this.#driver.untilQuiet();
+    const observed = observe(everything, new Set([workload.spec.namespace]));
     const prefix = `${workload.spec.kind}/${workload.spec.name}`;
     const own = observed.pods.filter((pod) => {
       const line = lineOfClusterPod(world, observed, pod) ?? '';
@@ -412,8 +420,14 @@ export class Replay {
     const wanted = new Narrator(this.#stepper).wantedReplicas(last, workload);
     if (ready !== wanted || own.length !== wanted)
       return `${ready} of ${wanted} pods are ready and ${own.length} exist`;
-    const versions = new Set(own.map(({ metadata }) => metadata.annotations?.[MARK.revision]));
-    return versions.size > 1 ? 'pods of an old version are left' : null;
+    const { spec } = workload;
+    const object = [...everything.deployments, ...everything.statefulSets, ...everything.daemonSets].find(
+      ({ metadata }) => metadata.namespace === spec.namespace && metadata.name === spec.name,
+    );
+    const template = object?.spec?.template as KubeObject | undefined;
+    const newest = template?.metadata.annotations?.[MARK.revision];
+    const old = own.filter(({ metadata }) => metadata.annotations?.[MARK.revision] !== newest).length;
+    return template && old > 0 ? `${old} of ${own.length} pods still run an old version` : null;
   }
 }
 

@@ -27,7 +27,7 @@ const { values } = parseArgs({
   },
 });
 
-type Outcome = 'same' | 'different' | 'too large';
+type Outcome = 'same' | 'known' | 'different' | 'too large';
 
 class Running {
   readonly case: Case;
@@ -35,11 +35,18 @@ class Running {
   /** The same with the assumptions of a normal search: controllers finish before anything else happens. */
   readonly strict: Reference;
   strictHolds = true;
+  /** The same before the last comparison. */
+  strictHeld = true;
   outcome: Outcome | null = null;
   compared = 0;
   /** Settled states that needed a second look; see `compareAll`. */
   late = 0;
   report = '';
+  /**
+   * Known difference: the controller of budgets does not watch the size of a workload, only its pods. When a
+   * quota refuses the new pods, nothing tells it that the size changed, and the status stays as it was.
+   */
+  differsOnlyInBudgets = false;
 
   constructor(own: Case) {
     this.case = own;
@@ -67,6 +74,7 @@ class Running {
   /** Returns false when the cluster is in a state that the model does not allow. */
   compare(everything: Everything, step: string): boolean {
     const seen = snapshotOfCluster(this.world, observe(everything, new Set([this.case.namespace])));
+    this.strictHeld = this.strictHolds;
     if (this.strictHolds) {
       const before = this.strict.possible;
       this.strictHolds = this.strict.settle() !== null && this.strict.keep(seen) > 0;
@@ -84,6 +92,10 @@ class Running {
     this.reference.possible = settled;
     const allowed = settled.map((state) => snapshotOfModel(this.reference.stepper, state));
     this.report = describe(this, step, seen, allowed);
+    const withoutBudgets = (snapshot: Snapshot) =>
+      snapshot.filter((line) => !line.startsWith('PodDis')).join();
+    this.differsOnlyInBudgets =
+      this.world.quotas.length > 0 && allowed.some((own) => withoutBudgets(own) === withoutBudgets(seen));
     return false;
   }
 }
@@ -147,6 +159,7 @@ async function compareAll(
   let everything = await driver.settle();
   const differing = running.filter((one) => !one.compare(everything, nameOf(one)));
   if (differing.length === 0) return everything;
+  for (const one of differing) one.strictHolds = one.strictHeld;
   await driver.untilSchedulerRetries();
   everything = await driver.settle();
   for (const one of differing) {
@@ -154,7 +167,7 @@ async function compareAll(
       one.late++;
       one.report = '';
     } else {
-      one.outcome = 'different';
+      one.outcome = one.differsOnlyInBudgets ? 'known' : 'different';
     }
   }
   return everything;
@@ -252,7 +265,7 @@ async function main(): Promise<number> {
   await Promise.all(workers);
   results.sort((a, b) => a.case.seed - b.case.seed);
   const amount = (outcome: Outcome) => results.filter((running) => running.outcome === outcome).length;
-  for (const { report } of results) if (report) console.log(`${report}\n`);
+  for (const { report, outcome } of results) if (outcome === 'different') console.log(`${report}\n`);
   for (const error of errors) console.log(`error in ${error}\n`);
   const compared = results.reduce((sum, running) => sum + running.compared, 0);
   const late = results.reduce((sum, running) => sum + running.late, 0);
@@ -263,6 +276,7 @@ async function main(): Promise<number> {
   console.log(
     `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
+      `${amount('known')} show a known difference, ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
   );

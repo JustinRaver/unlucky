@@ -6,6 +6,7 @@ import { replayAll } from './cli/replay.ts';
 import { findFixes } from './fix/search.ts';
 import { InputError } from './manifest/errors.ts';
 import { check } from './report/build.ts';
+import { renderGithub } from './report/github.ts';
 import { renderText } from './report/text.ts';
 import type { Report } from './report/types.ts';
 
@@ -38,6 +39,7 @@ async function main(): Promise<number> {
 
 function render(report: Report, args: Arguments): string {
   if (args.format === 'json') return `${JSON.stringify(report, null, 2)}\n`;
+  if (args.format === 'github') return renderGithub(report);
   const color = process.stdout.isTTY === true && !process.env.NO_COLOR;
   return renderText(report, { color, verbose: args.verbose });
 }

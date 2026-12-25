@@ -96,6 +96,7 @@ function deletePods(stepper: Stepper, workload: ModelWorkload, kind: number, sur
     const node = placedOn(stepper, pod);
     activeOnNode.set(node, (activeOnNode.get(node) ?? 0) + 1);
   }
+  const ranksByNode = workload.spec.kind === 'Deployment' && stepper.world.pools.length === 0;
   const pods: number[] = [];
   const groups: VictimGroup[] = [];
   stepper.eachPodGroup((pod, _, count) => {
@@ -107,8 +108,9 @@ function deletePods(stepper: Stepper, workload: ModelWorkload, kind: number, sur
       scheduled: phase !== Phase.Unscheduled,
       running: phase >= Phase.Unready,
       ready: phase >= Phase.Ready,
-      // Nobody knows which pods of a pool share a node.
-      colocated: stepper.world.pools.length === 0 ? activeOnNode.get(placedOn(stepper, pod))! : 0,
+      // A ReplicaSet without a Deployment does not look at the nodes at all (getReplicaSetsWithSameController
+      // finds nothing), and nobody knows which pods of a pool share a node.
+      colocated: ranksByNode ? activeOnNode.get(placedOn(stepper, pod))! : 0,
     });
   });
   for (const choice of chooseVictims(groups, surplus)) {
