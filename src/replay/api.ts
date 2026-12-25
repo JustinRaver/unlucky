@@ -26,6 +26,7 @@ const PLURALS: Record<string, string> = {
   ReplicaSet: '/apis/apps/v1/%/replicasets',
   StatefulSet: '/apis/apps/v1/%/statefulsets',
   DaemonSet: '/apis/apps/v1/%/daemonsets',
+  Event: '/api/v1/%/events',
   Pod: '/api/v1/%/pods',
   Service: '/api/v1/%/services',
   ResourceQuota: '/api/v1/%/resourcequotas',

@@ -135,3 +135,17 @@ function sizeOutOfRange({ metadata, spec }: KubeObject, everything: Everything):
   if (size === 0 || (size >= (minReplicas ?? 1) && size <= maxReplicas)) return null;
   return `has not corrected the size ${size} yet`;
 }
+
+/**
+ * When the machine that runs the control plane is so busy that kwok misses the signs of life of its nodes, the
+ * node controller gives the nodes up. kwok never reports them as ready again, so nothing after that counts.
+ */
+export function lostNodes({ nodes }: Everything, silentNodes: ReadonlySet<string>): string[] {
+  return nodes
+    .filter(({ metadata, status }) => {
+      const conditions = (status?.conditions ?? []) as { type: string; status: string }[];
+      const isUnknown = conditions.some((one) => one.type === 'Ready' && one.status === 'Unknown');
+      return isUnknown && !silentNodes.has(metadata.name);
+    })
+    .map(({ metadata }) => metadata.name);
+}

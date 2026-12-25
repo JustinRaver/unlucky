@@ -210,7 +210,7 @@ async function compareAll(
       ({ metadata, spec }) => metadata.namespace === one.case.namespace && !spec?.nodeName,
     );
   const mayBeLate = differing.filter(isWaiting);
-  for (const one of differing) if (!mayBeLate.includes(one)) one.outcome = one.verdictOnDifference;
+  for (const one of differing) if (!mayBeLate.includes(one)) await conclude(driver, one);
   if (mayBeLate.length === 0) return everything;
   for (const one of mayBeLate) one.strictHolds = one.strictHeld;
   await driver.untilSchedulerRetries();
@@ -220,10 +220,17 @@ async function compareAll(
       one.late++;
       one.report = '';
     } else {
-      one.outcome = one.verdictOnDifference;
+      await conclude(driver, one);
     }
   }
   return everything;
+}
+
+async function conclude(driver: Driver, one: Running): Promise<void> {
+  one.outcome = one.verdictOnDifference;
+  if (one.outcome !== 'different') return;
+  const history = await driver.history(one.case.namespace);
+  one.report += ['', '    what the controllers did:', ...history].join('\n      ');
 }
 
 async function untilServiceAccount(cluster: KwokCluster, namespace: string): Promise<void> {

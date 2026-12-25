@@ -3,10 +3,18 @@ import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
 import type { Observed } from './snapshot.ts';
 import { MARK } from './stages.ts';
-import { type Everything, refusedOwners, unfinishedWork } from './unfinished.ts';
+import { type Everything, lostNodes, refusedOwners, unfinishedWork } from './unfinished.ts';
 
 const QUIET_MS = 150;
 const POLL_MS = 60;
+
+interface ClusterMessage {
+  metadata: { creationTimestamp: string };
+  eventTime: string | null;
+  reason: string;
+  message: string;
+  involvedObject: { kind: string; name: string };
+}
 
 /** Does to a real cluster what the events of the model mean, and says when the cluster is done with it. */
 export class Driver {
@@ -70,6 +78,12 @@ export class Driver {
     while (Date.now() < end) {
       const before = await this.#cluster.activity();
       const everything = await this.read();
+      const lost = lostNodes(everything, this.#silent);
+      if (lost.length > 0) {
+        throw new Error(
+          `this machine is too busy: kwok sent no sign of life for ${lost.length} nodes in time`,
+        );
+      }
       const problem =
         before.open > 0
           ? `${before.open} items in the queues`
@@ -85,6 +99,17 @@ export class Driver {
       }
     }
     throw new Error(`the cluster did not settle within ${this.#limitMs / 1000} s: ${reason}`);
+  }
+
+  /** What the controllers say that they did, oldest first. */
+  async history(namespace: string): Promise<string[]> {
+    const events = await this.#cluster.api.list('Event', namespace);
+    return events
+      .map((event) => event as unknown as ClusterMessage)
+      .map(({ metadata, eventTime, reason, message, involvedObject: { kind, name } }) => {
+        return `${eventTime ?? metadata.creationTimestamp} ${kind}/${name} ${reason}: ${message}`;
+      })
+      .sort();
   }
 
   /** Waits until the scheduler looks again at the pods that it gave up on; see `schedulerRetries`. */
