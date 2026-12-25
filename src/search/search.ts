@@ -4,6 +4,7 @@ import type { StepFilter, Stepper } from '../model/stepper.ts';
 import { isEvent, isExternal, type Step } from '../model/steps.ts';
 import { grow, IntList } from './arrays.ts';
 import { findTraps, type Graph } from './recover.ts';
+import { Recovery } from './recovery.ts';
 import { StateStore } from './store.ts';
 
 export type Property =
@@ -18,6 +19,8 @@ export interface Violation {
   events: number;
   /** Number of all steps on the way. */
   depth: number;
+  /** False when there were too many states to be sure that nothing leads out of the last one. */
+  certain: boolean;
 }
 
 export interface SearchLimits {
@@ -37,6 +40,9 @@ export interface SearchLimits {
   /** Look for this property only, and stop after the layer that violates it. */
   target?: Property;
 }
+
+/** For the proof that nothing leads out of a state; no event happens there, so few states follow. */
+const RECOVERY_STATES = 200_000;
 
 export function isSameProperty(a: Property, b: Property): boolean {
   if (a.kind === 'outage' && b.kind === 'outage') return a.service === b.service;
@@ -210,6 +216,7 @@ export class Search {
         state: id,
         events,
         depth: this.#depths[id]!,
+        certain: true,
       });
     }
   }
@@ -217,15 +224,15 @@ export class Search {
   /** Per property: 0 the state is on its way, 1 the goal holds, 2 nobody asks for the goal here. */
   #rememberGoals(id: number, state: State): void {
     const at = id * this.#goalCount;
-    this.#goals[at] = isDraining(this.#stepper, state) ? 0 : 1;
-    for (const workload of this.#stepper.world.workloads) {
-      const goal = hasWantedState(this.#stepper, state, workload)
-        ? 1
-        : hasBrokenTarget(this.#stepper, state, workload)
-          ? 2
-          : 0;
-      this.#goals[at + 1 + workload.index] = goal;
-    }
+    for (let goal = 0; goal < this.#goalCount; goal++) this.#goals[at + goal] = this.#goalIn(state, goal);
+  }
+
+  #goalIn(state: State, goal: number): number {
+    const stepper = this.#stepper;
+    if (goal === 0) return isDraining(stepper, state) ? 0 : 1;
+    const workload = stepper.world.workloads[goal - 1]!;
+    if (hasWantedState(stepper, state, workload)) return 1;
+    return hasBrokenTarget(stepper, state, workload) ? 2 : 0;
   }
 
   #addTraps(): void {
@@ -238,26 +245,33 @@ export class Search {
       goalCount: this.#goalCount,
     };
     findTraps(graph).forEach((traps, goal) => {
-      let first = -1;
-      for (const id of traps) if (first < 0 || this.#isBefore(id, first)) first = id;
-      if (first < 0) return;
       const property: Property =
         goal === 0 ? { kind: 'stuck-drain' } : { kind: 'stuck-workload', workload: goal - 1 };
       if (this.#limits.target && !isSameProperty(property, this.#limits.target)) return;
+      const first = this.#firstTrap(traps, goal);
+      if (!first) return;
       this.#violations.push({
         property,
-        state: first,
-        events: this.#layers[first]!,
-        depth: this.#depths[first]!,
+        state: first.id,
+        events: this.#layers[first.id]!,
+        depth: this.#depths[first.id]!,
+        certain: first.certain,
       });
     });
   }
 
-  #isBefore(a: number, b: number): boolean {
-    return (
-      this.#layers[a]! - this.#layers[b]! < 0 ||
-      (this.#layers[a] === this.#layers[b] && this.#depths[a]! < this.#depths[b]!)
-    );
+  /** The nearest state out of which really nothing leads; the filter of the search can hide a way. */
+  #firstTrap(traps: number[], goal: number): { id: number; certain: boolean } | null {
+    const stepper = this.#stepper;
+    const recovery = new Recovery(stepper, (state) => this.#goalIn(state, goal) === 1, RECOVERY_STATES);
+    const state = stepper.newState();
+    traps.sort((a, b) => this.#layers[a]! - this.#layers[b]! || this.#depths[a]! - this.#depths[b]!);
+    for (const id of traps) {
+      this.#store.load(id, state);
+      const isPossible = recovery.isPossible(state);
+      if (!isPossible) return { id, certain: isPossible === false };
+    }
+    return null;
   }
 
   #reserve(id: number): void {

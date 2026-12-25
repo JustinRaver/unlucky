@@ -206,14 +206,14 @@ interface FoundWays extends SearchResult {
 function waysOf(stepper: Stepper, result: FoundWays, only?: Property): Way[] {
   return result.violations
     .filter(({ property }) => !only || isSameProperty(property, only))
-    .map(({ property, state, events }) => {
+    .map(({ property, state, events, certain }) => {
       const trace = rebuildTrace(stepper, result, state);
       return {
         property,
         events,
         trace: result.changes ? withChange(trace, result.changes) : trace,
         stepper,
-        confirmed: true,
+        confirmed: certain,
       };
     });
 }
