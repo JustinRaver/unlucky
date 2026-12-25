@@ -1,0 +1,20 @@
+# Not part of CI: GitHub sometimes has no Mac for a job, and nothing else should wait for one.
+name: macOS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests on macOS
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: npm test
