@@ -177,6 +177,31 @@ export class Stepper {
     return Math.max(0, room);
   }
 
+  /**
+   * Whether controllers want more pods than the quota has room for. They work side by side, so then each of them
+   * can get any share, and pods have to come one by one.
+   */
+  isQuotaContested(state: State, room: number): boolean {
+    let missing = 0;
+    for (const workload of this.world.workloads) {
+      if (workload.quotas.length === 0) continue;
+      const at = this.offset(workload);
+      const { kind } = workload.spec;
+      if (kind === 'Deployment' || kind === 'ReplicaSet') {
+        for (let revision = 0; revision < this.world.revisions; revision++) {
+          const active = this.activeCount(state, kindOf(workload, revision));
+          missing += Math.max(0, state.head[at + Word.Spec + revision]! - active);
+        }
+        continue;
+      }
+      const wanted = kind === 'DaemonSet' ? this.world.nodes.length : state.head[at + Word.Replicas]!;
+      let existing = 0;
+      for (let i = 0; i < state.count; i++) if (this.workloadOf(state.pods[i]!) === workload) existing++;
+      missing += Math.max(0, wanted - existing);
+    }
+    return missing > room;
+  }
+
   /** A pod that is overdue on a dead node does not count: pkg/quota/v1/evaluator/core/pods.go QuotaV1Pod */
   #quotaUsed(state: State, quota: ModelQuota, resource: number): number {
     let used = 0;

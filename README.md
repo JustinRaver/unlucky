@@ -17,7 +17,31 @@ npx github:JustinRaver/unlucky fix ./k8s                       # also look for t
 npx github:JustinRaver/unlucky replay ./k8s                    # repeat it on a real control plane
 ```
 
-EXAMPLE
+For example, in `scenarios/11-scale-down-breaks-spread`:
+
+```
+$ unlucky fix --allow scale-down,zone-failure --nodes 4 --zones 2 broken.yaml
+✗ Service/web can have 0 ready pods. It takes 2 ordinary events.
+  broken.yaml:25
+
+    start  web runs on node-b, node-c and node-d
+    1      the autoscaler scales Deployment/web from 3 to 2
+           … 1 more step of the controllers
+           the ReplicaSet deletes a pod of web on node-c   web 3/2 → 2/2
+    2      the zone of node-b and node-d fails   web 2/2 → 0/2
+
+Searched 343 states in 0.0 s: up to 2 events from {scale-down, zone-failure}, at most 1 failure, 4 nodes in 2 zones.
+
+Smallest fix that holds for Deployment/web (162 states, no way left; 4 cheaper combinations did not help)
+  - HorizontalPodAutoscaler/web: minReplicas: 3
+
+    apiVersion: autoscaling/v2
+    kind: HorizontalPodAutoscaler
+    metadata:
+      name: web
+    spec:
+      minReplicas: 3
+```
 
 `unlucky --help` lists all options. The exit code is 0 when nothing was found, 1 when something was found, 2 for
 wrong input, 3 when the search stopped at its limit, and 4 when a replay went another way than the model.

@@ -78,8 +78,9 @@ function manageReplicas(stepper: Stepper, workload: ModelWorkload): void {
     if (surplus > 0) {
       deletePods(stepper, workload, kind, surplus);
     } else if (surplus < 0 && workload.quotas.length > 0) {
-      const count = Math.min(-surplus, stepper.quotaRoom(current, workload));
-      if (count === 0) continue;
+      const room = stepper.quotaRoom(current, workload);
+      if (room === 0) continue;
+      const count = stepper.isQuotaContested(current, room) ? 1 : -surplus;
       const next = stepper.begin();
       for (let i = 0; i < count; i++) next.add(codec.pack(kind, -1, Phase.Unscheduled));
       stepper.commit(Step.CreatePods, kind, count);
@@ -162,7 +163,11 @@ function syncStatefulSetStep(stepper: Stepper, workload: ModelWorkload): void {
   // An error while creating a pod ends the pass.
   const remove = room < wanted ? [] : actions.remove;
   if (Math.min(wanted, room) + remove.length === 0) return;
-  for (const accepted of acceptedCreations(wanted, room, workload.spec.parallel)) {
+  const contested = room < Infinity && wanted > 0 && stepper.isQuotaContested(current, room);
+  const shares = contested ? Array.from({ length: Math.min(wanted, room) }, (_, index) => index + 1) : [room];
+  for (const accepted of shares.flatMap((share) =>
+    acceptedCreations(wanted, share, workload.spec.parallel),
+  )) {
     const next = stepper.begin();
     for (const index of accepted) {
       const { ordinal, revision } = actions.create[index]!;
@@ -205,7 +210,9 @@ function syncDaemonSetSteps(stepper: Stepper, workload: ModelWorkload): void {
   const phase = world.constrainedPlacement ? Phase.Unscheduled : Phase.Bound;
   if (room > 0 && actions.create.length > 0) {
     // The controller creates them side by side in no fixed order, so with a quota any node can be the lucky one.
-    const batches = room < actions.create.length ? actions.create.map((node) => [node]) : [actions.create];
+    const batches = stepper.isQuotaContested(current, room)
+      ? actions.create.map((node) => [node])
+      : [actions.create];
     for (const batch of batches) {
       const next = stepper.begin();
       for (const node of batch) next.add(codec.pack(kind, node, phase));

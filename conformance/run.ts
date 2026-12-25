@@ -48,8 +48,14 @@ class Running {
    */
   differsOnlyInBudgets = false;
 
+  /**
+   * Known difference: the quota controller adds up the pods of its cache. When it misses a pod that has just been
+   * created, it writes a usage that is too low, and the API server lets in more pods than the quota allows.
+   */
+  exceedsQuota = false;
+
   get verdictOnDifference(): Outcome {
-    return this.differsOnlyInBudgets ? 'known' : 'different';
+    return this.differsOnlyInBudgets || this.exceedsQuota ? 'known' : 'different';
   }
 
   constructor(own: Case) {
@@ -96,6 +102,10 @@ class Running {
     this.reference.possible = settled;
     const allowed = settled.map((state) => snapshotOfModel(this.reference.stepper, state));
     this.report = describe(this, step, seen, allowed);
+    this.exceedsQuota = this.world.quotas.some(({ spec }) => {
+      const pods = everything.pods.filter(({ metadata }) => metadata.namespace === this.case.namespace);
+      return pods.filter(({ metadata }) => !metadata.deletionTimestamp).length > (spec.hard.pods ?? Infinity);
+    });
     const withoutBudgets = (snapshot: Snapshot) =>
       snapshot.filter((line) => !line.startsWith('PodDis')).join();
     this.differsOnlyInBudgets =
@@ -289,7 +299,7 @@ async function main(): Promise<number> {
   console.log(
     `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
-      `${amount('known')} show a known difference, ` +
+      `${amount('known')} show a known difference (${results.filter((running) => running.outcome === 'known' && running.exceedsQuota).length} a quota that let in too many pods), ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,
   );
