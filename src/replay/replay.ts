@@ -313,7 +313,7 @@ export class Replay {
       }
       case Step.Schedule:
         if (isBoundAtBirth(this.#stepper, subject)) return;
-        // After a preemption the pod has no gate any more and moves by itself.
+        if (await this.#hasMoved(subject, detail)) return;
         return this.#place(subject, detail);
       case Step.Preempt:
         return this.#place(subject, detail);
@@ -327,6 +327,16 @@ export class Replay {
       case Step.SyncBudget:
         return;
     }
+  }
+
+  /** After a preemption the pod has no gate any more, so it takes the node as soon as its victims are gone. */
+  async #hasMoved(pod: number, node: number): Promise<boolean> {
+    const { codec } = this.#stepper;
+    const isNominated = codec.node(pod) >= 0 && this.#stepper.workloadOf(pod).spec.kind !== 'DaemonSet';
+    if (!isNominated) return false;
+    const everything = await this.#atRest();
+    const placed = codec.pack(codec.kind(pod), node, Phase.Bound);
+    return this.#matching(everything, pod).length === 0 && this.#matching(everything, placed).length > 0;
   }
 
   /** The real scheduler decides; a strong preference makes it take the node of the trace if it may. */

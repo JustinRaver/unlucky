@@ -152,10 +152,10 @@ compares every settled state. @@CONF@@ See
 [docs/MODEL.md](docs/MODEL.md#comparison-with-a-real-control-plane).
 
 **Do the shortcuts of the search lose something?** `node bench/shortcuts.ts` compares them with one search of
-everything. @@SHORTCUTS@@
+everything. 6,000 random cases with the simplified cluster and 10,000 with groups of workloads: 0 differences. These cases were not used while fixing.
 
 **Do the fixes hold?** `node bench/patches.ts` writes the printed patches into random manifests, one by one and all
-together, and searches again. @@PATCHES@@
+together, and searches again. 5,000 random cases with 1,651 patches, and 285 sets of several patches: every one holds.
 
 **Do linters find the same?** `node bench/linters/run.mjs` gives the broken and the repaired version of the 16
 [scenarios](scenarios) to two linters. With their default checks,
