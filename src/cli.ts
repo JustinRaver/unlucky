@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { HELP, readArguments, type Arguments } from './cli/args.ts';
 import { readInput } from './cli/input.ts';
+import { replayAll } from './cli/replay.ts';
 import { findFixes } from './fix/search.ts';
 import { InputError } from './manifest/errors.ts';
 import { check } from './report/build.ts';
@@ -10,7 +11,7 @@ import type { Report } from './report/types.ts';
 
 const EXIT = { holds: 0, broken: 1, input: 2, unfinished: 3 } as const;
 
-function main(): number {
+async function main(): Promise<number> {
   const args = readArguments(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(HELP);
@@ -23,9 +24,11 @@ function main(): number {
     process.stdout.write(`${version}\n`);
     return 0;
   }
-  const { manifests, nodes } = readInput(args);
+  const input = readInput(args);
+  const { manifests, nodes } = input;
   const { model, maxStates, likelyOnly } = args;
   const options = { model, maxStates, likelyOnly };
+  if (args.command === 'replay') return replayAll(input, options);
   const report = check(manifests, nodes, options, { now: () => performance.now() });
   if (args.command === 'fix' && report.verdict === 'broken')
     report.fixes = findFixes(manifests, nodes, options);
@@ -40,7 +43,7 @@ function render(report: Report, args: Arguments): string {
 }
 
 try {
-  process.exitCode = main();
+  process.exitCode = await main();
 } catch (error) {
   if (!(error instanceof InputError)) throw error;
   process.stderr.write(`unlucky: ${error.message}\n`);

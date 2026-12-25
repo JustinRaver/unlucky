@@ -2,7 +2,7 @@ import { asArray, asRecord, type Json, type JsonRecord } from '../manifest/acces
 import { readObjects, type SourceFile } from '../manifest/parse.ts';
 import type { NodeSpec } from '../manifest/types.ts';
 import type { KubeObject } from './api.ts';
-import { MARK } from './stages.ts';
+import { GATE, MARK } from './stages.ts';
 
 /** In the order in which a cluster needs them. */
 const APPLIED_KINDS = [
@@ -32,9 +32,11 @@ const POD_FIELDS = [
 ];
 
 /** The objects of the manifests that matter to the model, ready for the API server of a kwok cluster. */
-export function clusterObjects(files: SourceFile[]): KubeObject[] {
+export function clusterObjects(files: SourceFile[], { gated } = { gated: false }): KubeObject[] {
   const objects = files.flatMap(readObjects).map(({ json }) => json);
-  return APPLIED_KINDS.flatMap((kind) => objects.filter((object) => object.kind === kind).map(prepare));
+  return APPLIED_KINDS.flatMap((kind) =>
+    objects.filter((object) => object.kind === kind).map((object) => prepare(object, gated)),
+  );
 }
 
 export function clusterNode({ name, labels, taints, allocatable, unschedulable }: NodeSpec): KubeObject {
@@ -62,7 +64,7 @@ export function versionMarks(revision: number, broken: boolean): Record<string, 
   return { [MARK.revision]: String(revision), [MARK.broken]: broken ? 'true' : null };
 }
 
-function prepare(object: JsonRecord): KubeObject {
+function prepare(object: JsonRecord, gated: boolean): KubeObject {
   const { name, namespace, labels, annotations } = asRecord(object.metadata, 'metadata');
   const kind = String(object.kind);
   const metadata: JsonRecord = {
@@ -76,14 +78,17 @@ function prepare(object: JsonRecord): KubeObject {
     return {
       ...rest,
       metadata,
-      spec: { ...spec, template: prepareTemplate(asRecord(spec.template, 'template')) },
+      spec: { ...spec, template: prepareTemplate(asRecord(spec.template, 'template'), gated) },
     } as unknown as KubeObject;
   }
   if (kind === 'Pod') {
-    const template = prepareTemplate({
-      metadata: { ...metadata, ...(annotations ? { annotations } : {}) },
-      spec: object.spec!,
-    });
+    const template = prepareTemplate(
+      {
+        metadata: { ...metadata, ...(annotations ? { annotations } : {}) },
+        spec: object.spec!,
+      },
+      gated,
+    );
     return {
       ...rest,
       ...template,
@@ -93,7 +98,7 @@ function prepare(object: JsonRecord): KubeObject {
   return { ...rest, metadata } as unknown as KubeObject;
 }
 
-function prepareTemplate(template: JsonRecord): JsonRecord {
+function prepareTemplate(template: JsonRecord, gated: boolean): JsonRecord {
   const metadata = asRecord(template.metadata, 'template.metadata');
   const spec = asRecord(template.spec, 'template.spec');
   return {
@@ -102,6 +107,7 @@ function prepareTemplate(template: JsonRecord): JsonRecord {
       ...Object.fromEntries(
         POD_FIELDS.filter((field) => field in spec).map((field) => [field, spec[field]!]),
       ),
+      ...(gated && !spec.nodeName ? { schedulingGates: [{ name: GATE }] } : {}),
       // The real default of 30 seconds would only make a deletion on a dead machine look slow.
       terminationGracePeriodSeconds: 1,
       containers: asArray(spec.containers, 'containers').map(prepareContainer),

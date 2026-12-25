@@ -8,7 +8,8 @@ import { DEFAULT_OPTIONS, EVENT_KINDS } from '../src/model/options.ts';
 import { Stepper } from '../src/model/stepper.ts';
 import { compileWorld } from '../src/model/world.ts';
 import { KUBERNETES_VERSION, KwokCluster } from '../src/replay/cluster.ts';
-import { Driver, type Everything, observe } from '../src/replay/driver.ts';
+import { Driver, observe } from '../src/replay/driver.ts';
+import type { Everything } from '../src/replay/unfinished.ts';
 import { clusterNode, clusterObjects, versionMarks } from '../src/replay/objects.ts';
 import { snapshotOfCluster, snapshotOfModel, type Snapshot } from '../src/replay/snapshot.ts';
 import { generateCase, type Case, type ClusterEvent } from './generate.ts';
@@ -36,6 +37,8 @@ class Running {
   strictHolds = true;
   outcome: Outcome | null = null;
   compared = 0;
+  /** Settled states that needed a second look; see `compareAll`. */
+  late = 0;
   report = '';
 
   constructor(own: Case) {
@@ -61,27 +64,27 @@ class Running {
     return this.reference.stepper.world;
   }
 
-  compare(everything: Everything, step: string): void {
-    const seen = snapshotOfCluster(this.world, observe(everything, this.case.namespace));
+  /** Returns false when the cluster is in a state that the model does not allow. */
+  compare(everything: Everything, step: string): boolean {
+    const seen = snapshotOfCluster(this.world, observe(everything, new Set([this.case.namespace])));
     if (this.strictHolds) {
+      const before = this.strict.possible;
       this.strictHolds = this.strict.settle() !== null && this.strict.keep(seen) > 0;
+      if (!this.strictHolds) this.strict.possible = before;
     }
     const settled = this.reference.settle();
     if (settled === null) {
       this.outcome = 'too large';
-      return;
+      return true;
     }
     if (this.reference.keep(seen) > 0) {
       this.compared++;
-      return;
+      return true;
     }
-    this.outcome = 'different';
-    this.report = describe(
-      this,
-      step,
-      seen,
-      settled.map((state) => snapshotOfModel(this.reference.stepper, state)),
-    );
+    this.reference.possible = settled;
+    const allowed = settled.map((state) => snapshotOfModel(this.reference.stepper, state));
+    this.report = describe(this, step, seen, allowed);
+    return false;
   }
 }
 
@@ -98,7 +101,7 @@ function describe(running: Running, step: string, seen: Snapshot, allowed: Snaps
 
 async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]> {
   const { api } = cluster;
-  const driver = new Driver(cluster);
+  const driver = new Driver(cluster, false);
   const all = batch.map((own) => new Running(own));
   for (const { world } of all) for (const node of world.nodes) await api.create(clusterNode(node));
   await Promise.all(
@@ -111,8 +114,7 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
       }
     }),
   );
-  let everything = await driver.settle();
-  for (const running of all) running.compare(everything, 'the start');
+  let everything = await compareAll(driver, all, () => 'the start');
 
   const steps = Math.max(...batch.map(({ events }) => events.length));
   for (let step = 0; step < steps; step++) {
@@ -122,14 +124,40 @@ async function runBatch(cluster: KwokCluster, batch: Case[]): Promise<Running[]>
     await Promise.all(
       active.map((running) => applyEvent(cluster, driver, running, running.case.events[step]!, last)),
     );
-    everything = await driver.settle();
-    for (const running of active) {
-      const events = running.case.events.slice(0, step + 1).map((event) => JSON.stringify(event));
-      running.compare(everything, events.join(', '));
-    }
+    everything = await compareAll(driver, active, ({ case: { events } }) =>
+      events
+        .slice(0, step + 1)
+        .map((event) => JSON.stringify(event))
+        .join(', '),
+    );
   }
   for (const running of all) running.outcome ??= 'same';
   return all;
+}
+
+/**
+ * The scheduler can leave a pod waiting that has a place, because it overlooked the event that made room. It
+ * notices that later by itself, so a case that differs gets a second look after that.
+ */
+async function compareAll(
+  driver: Driver,
+  running: Running[],
+  nameOf: (running: Running) => string,
+): Promise<Everything> {
+  let everything = await driver.settle();
+  const differing = running.filter((one) => !one.compare(everything, nameOf(one)));
+  if (differing.length === 0) return everything;
+  await driver.untilSchedulerRetries();
+  everything = await driver.settle();
+  for (const one of differing) {
+    if (one.compare(everything, nameOf(one))) {
+      one.late++;
+      one.report = '';
+    } else {
+      one.outcome = 'different';
+    }
+  }
+  return everything;
 }
 
 async function untilServiceAccount(cluster: KwokCluster, namespace: string): Promise<void> {
@@ -157,13 +185,14 @@ async function applyEvent(
       await driver.uncordon(nodeOf(event.node));
       break;
     case 'node-failure':
-      await driver.fail(nodeOf(event.node), last.pods);
+      await driver.freeze(nodeOf(event.node), last.pods);
+      await driver.silence(nodeOf(event.node));
       break;
     case 'node-back':
       await driver.bringBack(nodeOf(event.node), last.pods);
       break;
     case 'crash': {
-      const pods = observe(last, running.case.namespace).pods.filter(
+      const pods = observe(last, new Set([running.case.namespace])).pods.filter(
         ({ metadata, status }) =>
           metadata.labels?.app === `w${event.workload}` &&
           status?.phase === 'Running' &&
@@ -226,12 +255,13 @@ async function main(): Promise<number> {
   for (const { report } of results) if (report) console.log(`${report}\n`);
   for (const error of errors) console.log(`error in ${error}\n`);
   const compared = results.reduce((sum, running) => sum + running.compared, 0);
+  const late = results.reduce((sum, running) => sum + running.late, 0);
   const strict = results.filter((running) => running.outcome === 'same' && running.strictHolds).length;
   const large = results
     .filter((running) => running.outcome === 'too large')
     .map((running) => running.case.seed);
   console.log(
-    `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared, ` +
+    `Kubernetes ${KUBERNETES_VERSION}: ${results.length} cases, ${compared} settled states compared (${late} after the scheduler looked again), ` +
       `${amount('same')} cases agree (${strict} also without races), ${amount('different')} differ, ` +
       `${large.length} too large for the model${large.length > 0 ? ` (${large.join(', ')})` : ''}, ` +
       `${errors.length} batches with an error, ${((Date.now() - begin) / 1000).toFixed(0)} s`,

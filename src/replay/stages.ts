@@ -12,6 +12,9 @@ export const MARK = {
   finish: 'unlucky.dev/may-finish',
 } as const;
 
+/** Holds a new pod back from the scheduler, in a cluster with gates. */
+export const GATE = 'unlucky.dev/hold';
+
 const annotation = (name: string, operator: 'Exists' | 'DoesNotExist') => ({
   jq: { key: `.metadata.annotations["${name}"]`, operator },
 });
@@ -103,6 +106,19 @@ export const UNREACHABLE_SECONDS = 2;
 /** After this time without a sign of life the node controller marks a node; kwok sends one four times as often. */
 const SILENCE_SECONDS = 12;
 
+/** The replay steers the scheduler with a preferred node; with this weight no other score can win over it. */
+export const SCHEDULER_CONFIG = JSON.stringify({
+  apiVersion: 'kubescheduler.config.k8s.io/v1',
+  kind: 'KubeSchedulerConfiguration',
+  profiles: [
+    {
+      schedulerName: 'default-scheduler',
+      plugins: { score: { enabled: [{ name: 'NodeAffinity', weight: 1000 }] } },
+    },
+  ],
+});
+export const SCHEDULER_CONFIG_PATH = '/etc/unlucky/scheduler.yaml';
+
 export function clusterConfig(gated: boolean): string {
   const patch = (name: string, extra: Record<string, string>) => ({
     name,
@@ -111,6 +127,7 @@ export function clusterConfig(gated: boolean): string {
   const kwokctl = {
     apiVersion: 'config.kwok.x-k8s.io/v1alpha1',
     kind: 'KwokctlConfiguration',
+    ...(gated ? { options: { kubeSchedulerConfig: SCHEDULER_CONFIG_PATH } } : {}),
     componentsPatches: [
       patch('kwok-controller', {
         'node-lease-duration-seconds': String(SILENCE_SECONDS),
@@ -119,10 +136,15 @@ export function clusterConfig(gated: boolean): string {
         'node-monitor-period': '1s',
         'node-monitor-grace-period': `${SILENCE_SECONDS}s`,
         'horizontal-pod-autoscaler-sync-period': '1s',
+        // A pod that is overdue on a dead machine leaves the usage of a quota only at the next full sync.
+        'resource-quota-sync-period': '3s',
       }),
+      // The scheduler looks again at pods that it could not place, even when no event gives a reason to; this
+      // happens after 5 minutes by default.
+      patch('kube-scheduler', { 'pod-max-in-unschedulable-pods-duration': '1s' }),
       patch('kube-apiserver', {
-        'default-unreachable-toleration-seconds': String(UNREACHABLE_SECONDS),
-        'default-not-ready-toleration-seconds': String(UNREACHABLE_SECONDS),
+        // With gates the replay itself says when the 5 minutes are over.
+        ...(gated ? {} : { 'default-unreachable-toleration-seconds': String(UNREACHABLE_SECONDS) }),
       }),
     ],
   };

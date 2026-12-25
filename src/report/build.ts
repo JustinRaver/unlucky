@@ -17,6 +17,8 @@ export interface CheckHooks {
   now: () => number;
   /** Runs before the search of each group. */
   onGroup?: (index: number, total: number, workloads: string[]) => void;
+  /** Gets every finding together with the way that it tells. */
+  onFinding?: (finding: Finding, way: Way) => void;
 }
 
 /** Searches every group of workloads and turns the shortest ways into findings. */
@@ -42,7 +44,11 @@ export function check(
     const search = new GroupSearch(group, nodes, options);
     const result = search.run();
     if (result.cannotStart) findings.push(cannotStart(result.cannotStart.stepper, result.cannotStart.state));
-    findings.push(...mergeWays(result.ways).map((way) => toFinding(search, way, options)));
+    for (const way of mergeWays(result.ways)) {
+      const { finding, told } = toFinding(search, way);
+      findings.push(finding);
+      hooks.onFinding?.(finding, told);
+    }
     states += search.states;
     transitions += search.transitions;
     complete &&= result.complete;
@@ -108,15 +114,22 @@ function mergeWays(ways: Way[]): Way[] {
   );
 }
 
-function toFinding(search: GroupSearch, way: Way, options: SearchOptions): Finding {
-  const { property, stepper, trace, events } = way;
+/** The finding, and the way that its story tells. */
+function toFinding(search: GroupSearch, way: Way): { finding: Finding; told: Way } {
   const story = tellStory(way);
-  const likelyWay = story.unlikelyPlacement ? search.findLikely(property) : null;
+  const likelyWay = story.unlikelyPlacement ? search.findLikely(way.property) : null;
+  // With the same number of events the way without a strange placement is the better story.
+  if (likelyWay && likelyWay.events === way.events) {
+    return { finding: describeFinding(likelyWay, tellStory(likelyWay), null), told: likelyWay };
+  }
+  return { finding: describeFinding(way, story, likelyWay), told: way };
+}
+
+function describeFinding(way: Way, story: StoryTrace, likelyWay: Way | null): Finding {
+  const { property, stepper, trace, events } = way;
   const end = trace.steps.at(-1)?.after ?? trace.start;
   const explainer = new Explainer(stepper);
   const { world } = stepper;
-  // With the same number of events the way without a strange placement is the better story.
-  if (likelyWay && likelyWay.events === events) return toFinding(search, likelyWay, options);
   const common = { events, trace: story, ...(likelyWay ? { likely: tellStory(likelyWay) } : {}) };
   switch (property.kind) {
     case 'outage': {

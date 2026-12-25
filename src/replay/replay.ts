@@ -1,0 +1,432 @@
+import type { Way } from '../check/ways.ts';
+import type { SourceFile } from '../manifest/parse.ts';
+import { NodeFlag, Phase, type State } from '../model/state.ts';
+import type { Stepper } from '../model/stepper.ts';
+import { isController, Step } from '../model/steps.ts';
+import { Narrator } from '../report/words.ts';
+import type { TraceStep } from '../search/trace.ts';
+import type { KubeObject } from './api.ts';
+import type { KwokCluster } from './cluster.ts';
+import { Driver, observe } from './driver.ts';
+import { clusterNode, clusterObjects, versionMarks } from './objects.ts';
+import {
+  isPodReady,
+  lineOfClusterPod,
+  lineOfModelPod,
+  sameSnapshot,
+  snapshotOfCluster,
+  snapshotOfModel,
+} from './snapshot.ts';
+import { GATE, MARK } from './stages.ts';
+import type { Everything } from './unfinished.ts';
+
+export interface ReplayStep {
+  text: string;
+  /** Whether the cluster and the model agree after it; `null` where the model is between two steps. */
+  same: boolean | null;
+}
+
+export interface ReplayResult {
+  steps: ReplayStep[];
+  /** What differs at the first step that is not the same: lines of only one side. */
+  difference: { onlyInCluster: string[]; onlyInModel: string[] } | null;
+  /** What the cluster shows at the end, after every pod may start and every drain tried again. */
+  ending: string;
+  reproduced: boolean;
+}
+
+/** Repeats one way on a cluster with gates, and compares the states wherever the controllers are at rest. */
+export class Replay {
+  readonly #cluster: KwokCluster;
+  readonly #driver: Driver;
+  readonly #stepper: Stepper;
+  readonly #way: Way;
+  readonly #files: SourceFile[];
+  readonly #namespaces: ReadonlySet<string>;
+
+  constructor(cluster: KwokCluster, way: Way, files: SourceFile[]) {
+    this.#cluster = cluster;
+    this.#driver = new Driver(cluster, true);
+    this.#stepper = way.stepper;
+    this.#way = way;
+    this.#files = files;
+    this.#namespaces = new Set(way.stepper.world.workloads.map(({ spec }) => spec.namespace));
+  }
+
+  async run(onStep: (step: ReplayStep) => void): Promise<ReplayResult> {
+    const { trace } = this.#way;
+    const narrator = new Narrator(this.#stepper);
+    const steps: ReplayStep[] = [];
+    let difference: ReplayResult['difference'] = null;
+    const report = (step: ReplayStep) => {
+      steps.push(step);
+      onStep(step);
+    };
+
+    await this.#start(trace.start);
+    difference = await this.#compare(trace.start);
+    report({ text: 'the cluster runs all pods as in the first state', same: difference === null });
+    let before = trace.start;
+    for (let index = 0; index < trace.steps.length && !difference; index++) {
+      const step = trace.steps[index]!;
+      if (!isController(step.step)) await this.#steerDeletions(before, trace.steps.slice(index));
+      await this.#act(before, step);
+      const next = trace.steps[index + 1];
+      const isAtRest = !next || !isController(next.step);
+      if (isAtRest) difference = await this.#compare(step.after);
+      report({ text: narrator.tell(before, step).text, same: isAtRest ? difference === null : null });
+      before = step.after;
+    }
+    if (difference) return { steps, difference, ending: '', reproduced: false };
+    return { steps, difference, ...(await this.#ending()) };
+  }
+
+  /** Creates the objects, and places and starts the pods as the first state of the trace says. */
+  async #start(state: State): Promise<void> {
+    const { api } = this.#cluster;
+    const { world, codec } = this.#stepper;
+    for (const node of world.nodes) await api.create(clusterNode(node));
+    const existing = new Set((await api.list('Namespace')).map(({ metadata }) => metadata.name));
+    for (const name of this.#namespaces) {
+      if (existing.has(name)) continue;
+      await api.create({ apiVersion: 'v1', kind: 'Namespace', metadata: { name } });
+    }
+    await this.#untilServiceAccounts();
+    const own = new Set(world.workloads.map(({ spec }) => `${spec.kind}/${spec.namespace}/${spec.name}`));
+    for (const object of clusterObjects(this.#files, { gated: true })) {
+      const namespace = object.metadata.namespace ?? 'default';
+      if (object.kind === 'Namespace' || object.kind === 'Node') continue;
+      // The replay sets the size itself where the autoscaler would do it at a time of its own.
+      if (object.kind === 'HorizontalPodAutoscaler') continue;
+      if (object.kind === 'PriorityClass') {
+        await api.create(object);
+        continue;
+      }
+      if (!this.#namespaces.has(namespace)) continue;
+      const workload = world.workloads.find(
+        ({ spec }) =>
+          spec.kind === object.kind && spec.namespace === namespace && spec.name === object.metadata.name,
+      );
+      if (!workload && ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Pod'].includes(object.kind!))
+        continue;
+      if (workload && 'replicas' in object.spec!) {
+        object.spec.replicas = new Narrator(this.#stepper).wantedReplicas(state, workload);
+      }
+      if (workload?.autoscaler)
+        object.spec!.replicas = new Narrator(this.#stepper).wantedReplicas(state, workload);
+      await api.create(object, namespace);
+    }
+    if (own.size === 0) return;
+    // A StatefulSet creates a pod only when the one before is ready, so place and start one after the other.
+    const left = Array.from(state.pods.subarray(0, state.count)).sort((a, b) => a - b);
+    for (const pod of left) {
+      const waiting = codec.pack(codec.kind(pod), -1, Phase.Unscheduled);
+      await this.#place(waiting, codec.node(pod));
+      await this.#markPod(codec.pack(codec.kind(pod), codec.node(pod), Phase.Bound), MARK.start);
+    }
+  }
+
+  async #untilServiceAccounts(): Promise<void> {
+    const end = Date.now() + 30_000;
+    for (const namespace of this.#namespaces) {
+      while ((await this.#cluster.api.list('ServiceAccount', namespace)).length === 0) {
+        if (Date.now() > end) throw new Error(`namespace ${namespace} has no service account after 30 s`);
+      }
+    }
+  }
+
+  async #act(before: State, { step, subject, detail, after }: TraceStep): Promise<void> {
+    const { world, codec } = this.#stepper;
+    const { api } = this.#cluster;
+    const nodeName = (node: number) => world.nodes[node]!.name;
+    const changed = (flag: number) =>
+      world.nodes
+        .map((_, node) => node)
+        .filter(
+          (node) => (before.head[codec.layout.node + node]! ^ after.head[codec.layout.node + node]!) & flag,
+        );
+    switch (step) {
+      case Step.Rollout:
+      case Step.BadRollout:
+      case Step.Revert: {
+        const { spec, autoscaler } = world.workloads[subject]!;
+        const template = { metadata: { annotations: versionMarks(detail, step === Step.BadRollout) } };
+        const resets = step !== Step.Revert && autoscaler && spec.replicasInManifest;
+        const patch = { spec: { template, ...(resets ? { replicas: spec.replicas } : {}) } };
+        await api.patch(spec.kind, spec.namespace, spec.name, patch);
+        return;
+      }
+      case Step.ScaleDown:
+      case Step.ScaleUp:
+      case Step.AutoscalerRestores: {
+        const { spec } = world.workloads[subject]!;
+        await api.patch(spec.kind, spec.namespace, spec.name, { spec: { replicas: detail } });
+        return;
+      }
+      case Step.Drain:
+        return this.#driver.cordon(nodeName(subject), true);
+      case Step.DrainDone:
+        if (world.options.drainedNodesReturn) await this.#driver.cordon(nodeName(subject), false);
+        return;
+      case Step.NodeFailure:
+      case Step.ZoneFailure: {
+        const { pods } = await this.#driver.untilQuiet();
+        for (const node of changed(NodeFlag.Down)) await this.#driver.freeze(nodeName(node), pods);
+        return;
+      }
+      case Step.NodeDetected:
+        for (const node of changed(NodeFlag.Detected)) await this.#driver.silence(nodeName(node));
+        return;
+      case Step.TaintEviction:
+        return this.#shortenToleration(nodeName(subject), detail);
+      case Step.NodeBack: {
+        const { pods } = await this.#driver.untilQuiet();
+        for (const node of changed(NodeFlag.Down)) await this.#driver.bringBack(nodeName(node), pods);
+        return;
+      }
+      case Step.Crash:
+        return this.#driver.crash(await this.#findPod(subject));
+      case Step.PodStarted:
+      case Step.PodReady:
+        return this.#markPod(subject, MARK.start);
+      case Step.PodGone:
+        return this.#markPod(subject, MARK.finish);
+      case Step.Evict: {
+        const pod = await this.#findPod(subject);
+        const { status, message } = await this.#driver.evict(pod);
+        if (status !== 201)
+          throw new Error(`the API server refuses the eviction of ${pod.metadata.name}: ${message}`);
+        return;
+      }
+      case Step.Schedule:
+        // After a preemption the pod has no gate any more and moves by itself.
+        return this.#place(subject, detail);
+      case Step.Preempt:
+        return this.#place(subject, detail);
+      case Step.PodAvailable:
+      case Step.SyncDeployment:
+      case Step.DeletePods:
+      case Step.CreatePods:
+      case Step.SyncStatefulSet:
+      case Step.SyncDaemonSet:
+      case Step.SyncBudget:
+        return;
+    }
+  }
+
+  /** The real scheduler decides; a strong preference makes it take the node of the trace if it may. */
+  async #place(pod: number, node: number): Promise<void> {
+    const { metadata, spec } = await this.#findPod(pod);
+    if (!((spec?.schedulingGates ?? []) as { name: string }[]).some(({ name }) => name === GATE)) return;
+    const affinity = structuredClone(spec?.affinity ?? {}) as { nodeAffinity?: Record<string, unknown> };
+    const preference = {
+      matchFields: [
+        { key: 'metadata.name', operator: 'In', values: [this.#stepper.world.nodes[node]!.name] },
+      ],
+    };
+    affinity.nodeAffinity = {
+      ...affinity.nodeAffinity,
+      preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference }],
+    };
+    const patch = { spec: { affinity, schedulingGates: null } };
+    const path = this.#cluster.api.path('Pod', metadata.namespace!, metadata.name);
+    await this.#cluster.api.request('PATCH', path, patch, 'application/merge-patch+json');
+  }
+
+  /**
+   * Among equal pods a ReplicaSet picks its victims by age, which the trace leaves open. The cost annotation
+   * tells it which ones the trace means: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost
+   */
+  async #steerDeletions(before: State, steps: TraceStep[]): Promise<void> {
+    const end = steps.findIndex(({ step }, index) => index > 0 && !isController(step));
+    const next = end < 0 ? steps : steps.slice(0, end);
+    const victims = next.filter(({ step }) => step === Step.DeletePods).flatMap((step) => step.victims);
+    const existing = Array.from(before.pods.subarray(0, before.count));
+    const everything = victims.length > 0 ? await this.#driver.untilQuiet() : null;
+    const taken = new Set<string>();
+    for (const victim of victims) {
+      if (!existing.includes(victim) || this.#stepper.codec.phase(victim) === Phase.Unscheduled) continue;
+      const pod = this.#matching(everything!, victim).find(({ metadata }) => !taken.has(metadata.uid!));
+      if (!pod) continue;
+      taken.add(pod.metadata.uid!);
+      await this.#driver.annotate(pod, 'controller.kubernetes.io/pod-deletion-cost', '-1000');
+    }
+  }
+
+  /** The taint manager takes the shortest toleration of a pod, so a second one replaces the wait of minutes. */
+  async #shortenToleration(node: string, seconds: number): Promise<void> {
+    const { pods } = await this.#driver.untilQuiet();
+    for (const pod of pods) {
+      if (pod.spec?.nodeName !== node || pod.metadata.deletionTimestamp) continue;
+      const tolerations = (pod.spec.tolerations ?? []) as {
+        key?: string;
+        effect?: string;
+        tolerationSeconds?: number;
+      }[];
+      const waits = tolerations.some(
+        ({ key, effect, tolerationSeconds }) =>
+          key === 'node.kubernetes.io/unreachable' &&
+          effect !== 'NoSchedule' &&
+          tolerationSeconds === seconds,
+      );
+      if (!waits) continue;
+      const short = {
+        key: 'node.kubernetes.io/unreachable',
+        operator: 'Exists',
+        effect: 'NoExecute',
+        tolerationSeconds: 1,
+      };
+      const path = this.#cluster.api.path('Pod', pod.metadata.namespace!, pod.metadata.name);
+      const patch = { spec: { tolerations: [...tolerations, short] } };
+      await this.#cluster.api.request('PATCH', path, patch, 'application/merge-patch+json');
+    }
+  }
+
+  async #markPod(pod: number, mark: string): Promise<void> {
+    await this.#driver.annotate(await this.#findPod(pod), mark, 'true');
+  }
+
+  /** A real pod that looks like the one of the trace. */
+  async #findPod(pod: number): Promise<KubeObject> {
+    const everything = await this.#atRest();
+    const [found] = this.#matching(everything, pod);
+    if (!found) throw new Error(`the cluster has no "${lineOfModelPod(this.#stepper, pod)}"`);
+    return found;
+  }
+
+  #matching(everything: Everything, pod: number): KubeObject[] {
+    const { world } = this.#stepper;
+    const observed = observe(everything, this.#namespaces);
+    const line = lineOfModelPod(this.#stepper, pod);
+    return observed.pods.filter((candidate) => lineOfClusterPod(world, observed, candidate) === line);
+  }
+
+  /** The model forgets a terminating pod when nothing can notice it, so the cluster may finish these at once. */
+  async #atRest(): Promise<Everything> {
+    for (;;) {
+      const everything = await this.#driver.untilQuiet();
+      const observed = observe(everything, this.#namespaces);
+      const forgotten = observed.pods.filter(
+        (pod) =>
+          pod.metadata.deletionTimestamp &&
+          !pod.metadata.annotations?.[MARK.finish] &&
+          !pod.metadata.annotations?.[MARK.frozen] &&
+          lineOfClusterPod(this.#stepper.world, observed, pod) === null,
+      );
+      if (forgotten.length === 0) return everything;
+      for (const pod of forgotten) await this.#driver.annotate(pod, MARK.finish, 'true');
+    }
+  }
+
+  async #compare(state: State): Promise<ReplayResult['difference']> {
+    const observed = observe(await this.#atRest(), this.#namespaces);
+    const real = snapshotOfCluster(this.#stepper.world, observed);
+    const model = snapshotOfModel(this.#stepper, state);
+    return sameSnapshot(real, model)
+      ? null
+      : { onlyInCluster: without(real, model), onlyInModel: without(model, real) };
+  }
+
+  /** For a trap: everything that waited for the replay may go on now, and the cluster must still be stuck. */
+  async #ending(): Promise<{ ending: string; reproduced: boolean }> {
+    const { property, trace } = this.#way;
+    const { world, codec } = this.#stepper;
+    const last = trace.steps.at(-1)?.after ?? trace.start;
+    const isDown = (node: number) => (last.head[codec.layout.node + node]! & NodeFlag.Down) !== 0;
+    if (property.kind === 'outage') {
+      const service = world.services[property.service]!;
+      const slices = await this.#cluster.api.list('EndpointSlice', service.spec.namespace);
+      const dead = new Set(world.nodes.filter((_, node) => isDown(node)).map(({ name }) => name));
+      const ready = slices
+        .filter(({ metadata }) => metadata.labels?.['kubernetes.io/service-name'] === service.spec.name)
+        .flatMap((slice) => (slice as unknown as { endpoints: Endpoint[] | null }).endpoints ?? [])
+        .filter(({ conditions, nodeName }) => conditions.ready && !dead.has(nodeName)).length;
+      return {
+        ending: `Service/${service.spec.name} has ${ready} ready endpoints on machines that run`,
+        reproduced: ready < service.minReady,
+      };
+    }
+    for (const [index, node] of world.nodes.entries()) {
+      if (last.head[codec.layout.node + index]! & NodeFlag.Draining) this.#driver.drains.add(node.name);
+    }
+    await this.#release();
+    if (property.kind === 'stuck-drain') {
+      const left = [...this.#driver.drains];
+      return {
+        ending:
+          left.length > 0
+            ? `the drain of ${left.join(', ')} still waits after every pod had its chance`
+            : 'the drain completed',
+        reproduced: left.length > 0,
+      };
+    }
+    const { spec } = world.workloads[property.workload]!;
+    const problem = await this.#unhappyWorkload(property.workload);
+    return {
+      ending: problem
+        ? `${spec.kind}/${spec.name}: ${problem}, after every pod had its chance`
+        : `${spec.kind}/${spec.name} recovered`,
+      reproduced: problem !== null,
+    };
+  }
+
+  /** Opens all gates until nothing moves any more. */
+  async #release(): Promise<void> {
+    for (;;) {
+      const observed = observe(await this.#driver.settle(), this.#namespaces);
+      let changes = 0;
+      for (const pod of observed.pods) {
+        const marks = pod.metadata.annotations ?? {};
+        if (marks[MARK.frozen]) continue;
+        const mark = pod.metadata.deletionTimestamp ? MARK.finish : MARK.start;
+        if (!marks[mark]) {
+          await this.#driver.annotate(pod, mark, 'true');
+          changes++;
+        }
+        if (pod.spec?.schedulingGates) {
+          const path = this.#cluster.api.path('Pod', pod.metadata.namespace!, pod.metadata.name);
+          await this.#cluster.api.request(
+            'PATCH',
+            path,
+            { spec: { schedulingGates: null } },
+            'application/merge-patch+json',
+          );
+          changes++;
+        }
+      }
+      if (changes === 0) return;
+    }
+  }
+
+  async #unhappyWorkload(index: number): Promise<string | null> {
+    const { world } = this.#stepper;
+    const workload = world.workloads[index]!;
+    const observed = observe(await this.#driver.untilQuiet(), new Set([workload.spec.namespace]));
+    const prefix = `${workload.spec.kind}/${workload.spec.name}`;
+    const own = observed.pods.filter((pod) => {
+      const line = lineOfClusterPod(world, observed, pod) ?? '';
+      return new RegExp(`^pod ${prefix}(-\\d+)? `).test(line);
+    });
+    const ready = own.filter((pod) => isPodReady(pod) && !pod.metadata.deletionTimestamp).length;
+    const last = this.#way.trace.steps.at(-1)?.after ?? this.#way.trace.start;
+    const wanted = new Narrator(this.#stepper).wantedReplicas(last, workload);
+    if (ready !== wanted || own.length !== wanted)
+      return `${ready} of ${wanted} pods are ready and ${own.length} exist`;
+    const versions = new Set(own.map(({ metadata }) => metadata.annotations?.[MARK.revision]));
+    return versions.size > 1 ? 'pods of an old version are left' : null;
+  }
+}
+
+interface Endpoint {
+  nodeName: string;
+  conditions: { ready?: boolean };
+}
+
+function without(lines: string[], others: string[]): string[] {
+  const rest = [...others];
+  return lines.filter((line) => {
+    const index = rest.indexOf(line);
+    if (index >= 0) rest.splice(index, 1);
+    return index < 0;
+  });
+}

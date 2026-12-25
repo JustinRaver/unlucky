@@ -54,7 +54,8 @@ What may happen
 Output
   --json   --format <text|json|github>   --verbose   --help   --version
 
-Exit code: 0 nothing found, 1 found something, 2 wrong input, 3 stopped at the limit without an answer.
+Exit code: 0 nothing found, 1 found something, 2 wrong input, 3 stopped at the limit without an answer,
+4 the replay on a real control plane went another way than the model.
 `;
 
 export function readArguments(argv: string[]): Arguments {

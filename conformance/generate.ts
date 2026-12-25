@@ -271,7 +271,6 @@ function makePlacement(random: Random, labels: { app: string; tier: string }): J
             ? { minDomains: random.int(1, 3) }
             : {}),
           ...(random.chance(0.3) ? { nodeTaintsPolicy: 'Honor' } : {}),
-          ...(random.chance(0.15) ? { nodeAffinityPolicy: 'Ignore' } : {}),
           ...(random.chance(0.2) ? { matchLabelKeys: ['pod-template-hash'] } : {}),
         },
       ],

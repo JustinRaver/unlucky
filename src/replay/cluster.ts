@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { KubeApi } from './api.ts';
-import { clusterConfig } from './stages.ts';
+import { clusterConfig, SCHEDULER_CONFIG } from './stages.ts';
 
 export const KUBERNETES_VERSION = 'v1.36.1';
 /** Pinned by digest, so Docker checks what it downloads. */
@@ -58,10 +58,10 @@ export class KwokCluster {
 
   static async start(name: string, gated: boolean): Promise<KwokCluster> {
     const folder = await mkdtemp(join(tmpdir(), 'unlucky-'));
-    const config = join(folder, 'kwok.yaml');
-    await writeFile(config, clusterConfig(gated));
+    await writeFile(join(folder, 'kwok.yaml'), clusterConfig(gated));
+    await writeFile(join(folder, 'scheduler.yaml'), SCHEDULER_CONFIG);
     const publish = Object.values(PORTS).flatMap((port) => ['--publish', `127.0.0.1::${port}`]);
-    const mount = `${config}:/etc/unlucky/kwok.yaml:ro`;
+    const mount = `${folder}:/etc/unlucky:ro`;
     try {
       await docker(
         'run',
@@ -117,12 +117,23 @@ export class KwokCluster {
       if (name === 'workqueue_adds_total') total += value;
     }
     for (const { name, labels, value } of scheduler) {
-      if (name === 'scheduler_pending_pods' && labels.queue !== 'unschedulable') open += value;
+      const isActive = labels.queue === 'active' || labels.queue === 'backoff';
+      if (name === 'scheduler_pending_pods' && isActive) open += value;
       if (name === 'scheduler_queue_incoming_pods_total' || name === 'scheduler_schedule_attempts_total') {
         total += value;
       }
     }
     return { open, total };
+  }
+
+  /** How often the scheduler looked again at pods for which no event had given it a reason to. */
+  async schedulerRetries(): Promise<number> {
+    return (await metrics(this.#ports.scheduler))
+      .filter(
+        ({ name, labels }) =>
+          name === 'scheduler_queue_incoming_pods_total' && labels.event === 'UnschedulableTimeout',
+      )
+      .reduce((total, { value }) => total + value, 0);
   }
 
   /** The default service account of a namespace has to exist before the API server accepts pods there. */

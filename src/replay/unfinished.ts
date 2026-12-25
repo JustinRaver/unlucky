@@ -1,0 +1,113 @@
+import type { KubeObject } from './api.ts';
+import { isPodReady } from './snapshot.ts';
+import { MARK } from './stages.ts';
+
+/** Everything in a cluster, read at one moment. */
+export interface Everything {
+  pods: KubeObject[];
+  nodes: KubeObject[];
+  deployments: KubeObject[];
+  statefulSets: KubeObject[];
+  daemonSets: KubeObject[];
+  replicaSets: KubeObject[];
+  budgets: KubeObject[];
+  quotas: KubeObject[];
+}
+
+export interface Expectations {
+  /** Machines of which the node controller should have noticed that they are gone. */
+  silentNodes: ReadonlySet<string>;
+  /** Pods start and stop only when somebody marks them. */
+  gated: boolean;
+}
+
+/** What a cluster still has to do according to its own objects, or `null` when it is done. */
+export function unfinishedWork(everything: Everything, expected: Expectations): string | null {
+  return (
+    staleStatus(everything, expected) ??
+    first(everything.nodes, (node) => staleTaints(node, expected.silentNodes)) ??
+    first(everything.pods, (pod) => podOnItsWay(pod, expected)) ??
+    first(everything.quotas, (quota) => staleQuota(quota, everything))
+  );
+}
+
+function first(objects: KubeObject[], problemOf: (object: KubeObject) => string | null): string | null {
+  for (const object of objects) {
+    const problem = problemOf(object);
+    if (problem !== null) return `${object.metadata.namespace ?? ''}/${object.metadata.name}: ${problem}`;
+  }
+  return null;
+}
+
+function staleStatus(everything: Everything, { gated }: Expectations): string | null {
+  const { deployments, statefulSets, daemonSets, replicaSets, budgets } = everything;
+  return first([...deployments, ...statefulSets, ...daemonSets, ...replicaSets, ...budgets], (object) => {
+    const { metadata, spec, status } = object;
+    const conditions = (status?.conditions ?? []) as { reason?: string }[];
+    // The controller of budgets gives up on a DaemonSet and then never writes the generation that it saw.
+    const gaveUp = conditions.some(({ reason }) => reason === 'SyncFailed');
+    const seen = Number(status?.observedGeneration ?? 0);
+    if (seen < (metadata.generation ?? 0) && !gaveUp) return 'its controller has not seen the newest spec';
+    if (!spec?.minReadySeconds || gated) return null;
+    const isWaiting = Number(status?.readyReplicas ?? 0) !== Number(status?.availableReplicas ?? 0);
+    return isWaiting ? 'waits for minReadySeconds' : null;
+  });
+}
+
+function staleTaints({ metadata, spec }: KubeObject, silentNodes: ReadonlySet<string>): string | null {
+  const taints = (spec?.taints ?? []) as { key: string; effect: string }[];
+  const has = (key: string) => taints.some((taint) => taint.key === `node.kubernetes.io/${key}`);
+  const unreachable = taints.filter(({ key }) => key === 'node.kubernetes.io/unreachable').length;
+  if (silentNodes.has(metadata.name) ? unreachable < 2 : unreachable > 0 || has('not-ready')) {
+    return 'its taints are not up to date';
+  }
+  return Boolean(spec?.unschedulable) === has('unschedulable') ? null : 'its cordon is not up to date';
+}
+
+function podOnItsWay(pod: KubeObject, { silentNodes, gated }: Expectations): string | null {
+  const { metadata, spec, status } = pod;
+  const marks = metadata.annotations ?? {};
+  if (marks[MARK.frozen]) {
+    if (!silentNodes.has(String(spec?.nodeName))) return null;
+    if (isPodReady(pod)) return 'is not marked as unready yet';
+    return !metadata.deletionTimestamp && mustLeave(pod) ? 'waits for its eviction from a dead node' : null;
+  }
+  if (metadata.deletionTimestamp) return gated && !marks[MARK.finish] ? null : 'stops';
+  if (!spec?.nodeName || (gated && !marks[MARK.start])) return null;
+  const isDone = marks[MARK.broken] === undefined ? isPodReady(pod) : status?.phase === 'Running';
+  return isDone ? null : 'starts';
+}
+
+/** Longer times than this belong to pods that the replay itself sends away when the story says so. */
+const SOON_SECONDS = 60;
+
+function mustLeave({ spec }: KubeObject): boolean {
+  const tolerations = (spec?.tolerations ?? []) as {
+    key?: string;
+    effect?: string;
+    tolerationSeconds?: number;
+  }[];
+  const matching = tolerations.filter(
+    ({ key, effect }) =>
+      (!key || key === 'node.kubernetes.io/unreachable') && (!effect || effect === 'NoExecute'),
+  );
+  if (matching.length === 0) return true;
+  return Math.min(...matching.map(({ tolerationSeconds }) => tolerationSeconds ?? Infinity)) < SOON_SECONDS;
+}
+
+/** The usage must be right, and a ReplicaSet that was refused before must have used the room. */
+function staleQuota({ metadata, status }: KubeObject, { pods, replicaSets }: Everything): string | null {
+  const { used, hard } = (status ?? {}) as { used?: Record<string, string>; hard?: Record<string, string> };
+  if (used?.pods === undefined || hard?.pods === undefined) return null;
+  const own = pods.filter((pod) => pod.metadata.namespace === metadata.namespace);
+  const counted = own.filter(
+    (pod) => !(pod.metadata.deletionTimestamp && pod.metadata.annotations?.[MARK.frozen]),
+  );
+  if (Number(used.pods) !== counted.length) return `says ${used.pods} pods, but there are ${counted.length}`;
+  if (Number(used.pods) >= Number(hard.pods)) return null;
+  const isRefused = replicaSets.some(
+    ({ metadata: set, spec, status: state }) =>
+      set.namespace === metadata.namespace && Number(spec?.replicas ?? 0) > Number(state?.replicas ?? 0),
+  );
+  return isRefused ? 'has room that a ReplicaSet has not used yet' : null;
+}

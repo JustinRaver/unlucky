@@ -1,7 +1,7 @@
 import { budgetStatus } from '../model/disruption.ts';
 import { Phase, type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import type { World } from '../model/world.ts';
+import type { ModelBudget, World } from '../model/world.ts';
 import type { KubeObject } from './api.ts';
 import { MARK } from './stages.ts';
 
@@ -22,27 +22,40 @@ function podLine(workload: string, ordinal: number | null, revision: number, nod
   return `pod ${name} version ${revision} ${node ? `on ${node} ` : ''}${phase}`;
 }
 
-export function snapshotOfModel({ world, codec }: Stepper, state: State): Snapshot {
+/** How the cluster shows a pod of the model; pods with the same line can stand for each other. */
+export function lineOfModelPod({ world, codec }: Stepper, pod: number): string {
+  const { workload, revision, ordinal } = world.kinds[codec.kind(pod)]!;
+  const { spec } = world.workloads[workload]!;
+  const phase = codec.phase(pod);
+  const node = phase === Phase.Unscheduled ? '' : world.nodes[codec.node(pod)]!.name;
+  const own = spec.kind === 'StatefulSet' ? ordinal : null;
+  return podLine(`${spec.kind}/${spec.name}`, own, revision, node, PHASE_NAMES[phase]!);
+}
+
+export function snapshotOfModel(stepper: Stepper, state: State): Snapshot {
+  const { world, codec } = stepper;
   const lines: Snapshot = [];
   for (let i = 0; i < state.count; i++) {
-    const pod = state.pods[i]!;
-    const { workload, revision, ordinal } = world.kinds[codec.kind(pod)]!;
-    const { spec } = world.workloads[workload]!;
-    const phase = codec.phase(pod);
-    const node = phase === Phase.Unscheduled ? '' : world.nodes[codec.node(pod)]!.name;
-    const own = spec.kind === 'StatefulSet' ? ordinal : null;
-    lines.push(podLine(`${spec.kind}/${spec.name}`, own, revision, node, PHASE_NAMES[phase]!));
+    lines.push(lineOfModelPod(stepper, state.pods[i]!));
   }
   for (const workload of world.workloads) {
     if (workload.spec.kind === 'Pod' || workload.spec.kind === 'DaemonSet') continue;
     const replicas = state.head[codec.offset(workload) + Word.Replicas]!;
     lines.push(`${workload.spec.kind}/${workload.spec.name} wants ${replicas}`);
   }
-  for (const budget of world.budgets) {
+  for (const budget of comparableBudgets(world)) {
     const { disruptionsAllowed } = budgetStatus(world, codec, state, budget);
     lines.push(`PodDisruptionBudget/${budget.spec.name} allows ${disruptionsAllowed}`);
   }
   return lines.sort();
+}
+
+/**
+ * When two budgets select a pod, a change of the pod wakes up only one of them (disruption.go getPdbForPod),
+ * so the status of the other one is old. It does not matter: the eviction API refuses such a pod anyway.
+ */
+function comparableBudgets({ budgets, budgetsOfKind }: World): ModelBudget[] {
+  return budgets.filter((_, index) => !budgetsOfKind.some((own) => own.length > 1 && own.includes(index)));
 }
 
 export interface Observed {
@@ -53,28 +66,39 @@ export interface Observed {
   budgets: KubeObject[];
 }
 
+/** `null` for a pod that the model does not keep, because nothing can notice that it is still terminating. */
+export function lineOfClusterPod(world: World, { replicaSets }: Observed, pod: KubeObject): string | null {
+  const owner = pod.metadata.ownerReferences?.find((reference) => reference.controller);
+  const set =
+    owner?.kind === 'ReplicaSet' ? replicaSets.find(({ metadata }) => metadata.uid === owner.uid) : null;
+  const deployment = set?.metadata.ownerReferences?.[0]?.name;
+  const kind = deployment ? 'Deployment' : (owner?.kind ?? 'Pod');
+  const name = deployment ?? owner?.name ?? pod.metadata.name;
+  const phase = phaseOf(pod);
+  if (phase === 'stopping') {
+    const { namespace } = pod.metadata;
+    const workload = world.workloads.find(
+      ({ spec }) => spec.kind === kind && spec.name === name && spec.namespace === namespace,
+    );
+    if (workload && !workload.keepsTerminating) return null;
+  }
+  const ordinal = kind === 'StatefulSet' ? Number(pod.metadata.name.split('-').at(-1)) : null;
+  const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
+  return podLine(`${kind}/${name}`, ordinal, revision, String(pod.spec?.nodeName ?? ''), phase);
+}
+
 export function snapshotOfCluster(world: World, observed: Observed): Snapshot {
   const lines: Snapshot = [];
-  const deploymentOf = new Map(
-    observed.replicaSets.map(({ metadata }) => [metadata.uid, metadata.ownerReferences?.[0]?.name ?? null]),
-  );
   for (const pod of observed.pods) {
-    const owner = pod.metadata.ownerReferences?.find((reference) => reference.controller);
-    const deployment = owner?.kind === 'ReplicaSet' ? deploymentOf.get(owner.uid) : null;
-    const kind = deployment ? 'Deployment' : (owner?.kind ?? 'Pod');
-    const name = deployment ?? owner?.name ?? pod.metadata.name;
-    const workload = world.workloads.find(({ spec }) => spec.kind === kind && spec.name === name);
-    const phase = phaseOf(pod);
-    // The model forgets a pod at once when nothing can notice that it is still terminating.
-    if (phase === 'stopping' && workload && !workload.keepsTerminating) continue;
-    const ordinal = kind === 'StatefulSet' ? Number(pod.metadata.name.split('-').at(-1)) : null;
-    const revision = Number(pod.metadata.annotations?.[MARK.revision] ?? 0);
-    lines.push(podLine(`${kind}/${name}`, ordinal, revision, String(pod.spec?.nodeName ?? ''), phase));
+    const line = lineOfClusterPod(world, observed, pod);
+    if (line !== null) lines.push(line);
   }
   for (const { kind, metadata, spec } of observed.scaled) {
     lines.push(`${kind}/${metadata.name} wants ${Number(spec?.replicas)}`);
   }
+  const budgets = new Set(comparableBudgets(world).map(({ spec }) => spec.name));
   for (const { metadata, status } of observed.budgets) {
+    if (!budgets.has(metadata.name)) continue;
     lines.push(`PodDisruptionBudget/${metadata.name} allows ${Number(status?.disruptionsAllowed ?? 0)}`);
   }
   return lines.sort();

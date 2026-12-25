@@ -1,19 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { KubeObject } from './api.ts';
 import type { KwokCluster } from './cluster.ts';
-import { isPodReady, type Observed } from './snapshot.ts';
+import type { Observed } from './snapshot.ts';
 import { MARK } from './stages.ts';
-
-/** Everything in a cluster, read at one moment. */
-export interface Everything {
-  pods: KubeObject[];
-  nodes: KubeObject[];
-  deployments: KubeObject[];
-  statefulSets: KubeObject[];
-  daemonSets: KubeObject[];
-  replicaSets: KubeObject[];
-  budgets: KubeObject[];
-}
+import { type Everything, unfinishedWork } from './unfinished.ts';
 
 const QUIET_MS = 150;
 const POLL_MS = 60;
@@ -21,39 +11,32 @@ const POLL_MS = 60;
 /** Does to a real cluster what the events of the model mean, and says when the cluster is done with it. */
 export class Driver {
   readonly #cluster: KwokCluster;
+  readonly #gated: boolean;
   readonly #limitMs: number;
   /** Drains that still wait for pods, by node name. */
   readonly drains = new Set<string>();
-  readonly #failed = new Set<string>();
+  readonly #silent = new Set<string>();
 
-  constructor(cluster: KwokCluster, limitMs = 60_000) {
+  constructor(cluster: KwokCluster, gated: boolean, limitMs = 60_000) {
     this.#cluster = cluster;
+    this.#gated = gated;
     this.#limitMs = limitMs;
   }
 
   async read(): Promise<Everything> {
     const { api } = this.#cluster;
-    const kinds = [
-      'Pod',
-      'Node',
-      'Deployment',
-      'StatefulSet',
-      'DaemonSet',
-      'ReplicaSet',
-      'PodDisruptionBudget',
-    ];
-    const [pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets] = await Promise.all(
-      kinds.map((kind) => api.list(kind)),
-    );
-    return {
-      pods: pods!,
-      nodes: nodes!,
-      deployments: deployments!,
-      statefulSets: statefulSets!,
-      daemonSets: daemonSets!,
-      replicaSets: replicaSets!,
-      budgets: budgets!,
-    };
+    const [pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas] =
+      await Promise.all([
+        api.list('Pod'),
+        api.list('Node'),
+        api.list('Deployment'),
+        api.list('StatefulSet'),
+        api.list('DaemonSet'),
+        api.list('ReplicaSet'),
+        api.list('PodDisruptionBudget'),
+        api.list('ResourceQuota'),
+      ]);
+    return { pods, nodes, deployments, statefulSets, daemonSets, replicaSets, budgets, quotas };
   }
 
   /**
@@ -67,7 +50,10 @@ export class Driver {
     while (Date.now() < end) {
       const before = await this.#cluster.activity();
       const everything = await this.read();
-      const problem = before.open > 0 ? `${before.open} items in the queues` : this.#unfinished(everything);
+      const problem =
+        before.open > 0
+          ? `${before.open} items in the queues`
+          : unfinishedWork(everything, { silentNodes: this.#silent, gated: this.#gated });
       if (problem === null) {
         await delay(QUIET_MS);
         const after = await this.#cluster.activity();
@@ -81,6 +67,16 @@ export class Driver {
     throw new Error(`the cluster did not settle within ${this.#limitMs / 1000} s: ${reason}`);
   }
 
+  /** Waits until the scheduler looks again at the pods that it gave up on; see `schedulerRetries`. */
+  async untilSchedulerRetries(): Promise<void> {
+    const before = await this.#cluster.schedulerRetries();
+    const end = Date.now() + this.#limitMs;
+    while ((await this.#cluster.schedulerRetries()) === before) {
+      if (Date.now() > end) throw new Error(`the scheduler did not retry within ${this.#limitMs / 1000} s`);
+      await delay(500);
+    }
+  }
+
   /** Repeats the evictions of the open drains until they are complete or every one is refused. */
   async settle(): Promise<Everything> {
     for (;;) {
@@ -88,13 +84,10 @@ export class Driver {
       let progress = false;
       for (const node of [...this.drains]) {
         const pods = podsToDrain(everything, node);
-        if (pods.length === 0) {
-          this.drains.delete(node);
-          continue;
-        }
-        const waiting = pods.filter((pod) => !pod.metadata.deletionTimestamp);
-        for (const { metadata } of waiting) {
-          const { status } = await this.#cluster.api.evict(metadata.namespace!, metadata.name);
+        if (pods.length === 0) this.drains.delete(node);
+        for (const pod of pods) {
+          if (pod.metadata.deletionTimestamp) continue;
+          const { status } = await this.evict(pod);
           if (status === 201 || status === 404) progress = true;
         }
       }
@@ -102,65 +95,69 @@ export class Driver {
     }
   }
 
+  evict({ metadata }: KubeObject): Promise<{ status: number; message: string }> {
+    return this.#cluster.api.evict(metadata.namespace!, metadata.name);
+  }
+
   async drain(node: string): Promise<void> {
-    await this.#cluster.api.patch('Node', '', node, { spec: { unschedulable: true } });
+    await this.cordon(node, true);
     this.drains.add(node);
   }
 
   async uncordon(node: string): Promise<void> {
     this.drains.delete(node);
-    await this.#cluster.api.patch('Node', '', node, { spec: { unschedulable: null } });
+    await this.cordon(node, false);
   }
 
-  /** The kubelet goes silent; the node controller has to notice that itself. */
-  async fail(node: string, pods: KubeObject[]): Promise<void> {
-    this.#failed.add(node);
-    const frozen = pods.filter(({ spec }) => spec?.nodeName === node);
-    await Promise.all(frozen.map((pod) => this.annotate(pod, MARK.frozen, 'true')));
+  async cordon(node: string, unschedulable: boolean): Promise<void> {
+    await this.#cluster.api.patch('Node', '', node, { spec: { unschedulable: unschedulable || null } });
+  }
+
+  /** The machine stops: nothing happens to its pods any more, but nobody knows it yet. */
+  async freeze(node: string, pods: KubeObject[]): Promise<void> {
+    await Promise.all(podsOn(node, pods).map((pod) => this.annotate(pod, MARK.frozen, 'true')));
+  }
+
+  /** The kubelet sends no more signs of life; the node controller has to notice that itself. */
+  async silence(node: string): Promise<void> {
+    this.#silent.add(node);
     await this.#holdLease(node, 'nobody', 3600);
   }
 
   async bringBack(node: string, pods: KubeObject[]): Promise<void> {
-    this.#failed.delete(node);
-    await this.#holdLease(node, '', 1);
-    await this.#setNodeReady(node);
+    if (this.#silent.delete(node)) {
+      await this.#holdLease(node, null, 1);
+      await this.#setNodeReady(node);
+    }
     // The containers start again, so for a moment none of them is ready.
-    for (const pod of pods.filter(({ spec }) => spec?.nodeName === node)) {
-      if (!pod.metadata.deletionTimestamp) await this.#setPodUnready(pod);
+    for (const pod of podsOn(node, pods)) {
+      if (!pod.metadata.deletionTimestamp) await this.crash(pod);
       await this.annotate(pod, MARK.frozen, null);
     }
   }
 
-  crash(pod: KubeObject): Promise<void> {
-    return this.#setPodUnready(pod);
-  }
-
-  async annotate({ metadata }: KubeObject, name: string, value: string | null): Promise<void> {
-    await this.#cluster.api.patch('Pod', metadata.namespace!, metadata.name, {
-      metadata: { annotations: { [name]: value } },
-    });
-  }
-
-  async #setPodUnready({ metadata }: KubeObject): Promise<void> {
+  /** The containers stop and start again. */
+  async crash(pod: KubeObject): Promise<void> {
+    if (this.#gated) await this.annotate(pod, MARK.start, null);
     const lastTransitionTime = new Date().toISOString();
     const conditions = ['Ready', 'ContainersReady'].map((type) => ({
       type,
       status: 'False',
       lastTransitionTime,
     }));
-    await this.#cluster.api.patch(
-      'Pod',
-      metadata.namespace!,
-      metadata.name,
-      { status: { conditions } },
-      'status',
-    );
+    const { namespace, name } = pod.metadata;
+    await this.#cluster.api.patch('Pod', namespace!, name, { status: { conditions } }, 'status');
+  }
+
+  async annotate({ metadata }: KubeObject, name: string, value: string | null): Promise<void> {
+    const patch = { metadata: { annotations: { [name]: value } } };
+    await this.#cluster.api.patch('Pod', metadata.namespace!, metadata.name, patch);
   }
 
   /** kwok sends no sign of life for a node while somebody else holds its lease. */
-  async #holdLease(node: string, holderIdentity: string, leaseDurationSeconds: number): Promise<void> {
+  async #holdLease(node: string, holderIdentity: string | null, leaseDurationSeconds: number): Promise<void> {
     const path = `/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/${node}`;
-    const patch = { spec: { holderIdentity: holderIdentity || null, leaseDurationSeconds } };
+    const patch = { spec: { holderIdentity, leaseDurationSeconds } };
     await this.#cluster.api.request('PATCH', path, patch, 'application/merge-patch+json');
   }
 
@@ -175,81 +172,24 @@ export class Driver {
     };
     await this.#cluster.api.patch('Node', '', node, { status: { conditions: [condition] } }, 'status');
   }
+}
 
-  /** What the cluster still has to do, or `null`. */
-  #unfinished({
-    pods,
-    nodes,
-    deployments,
-    statefulSets,
-    daemonSets,
-    replicaSets,
-    budgets,
-  }: Everything): string | null {
-    for (const object of [...deployments, ...statefulSets, ...daemonSets, ...replicaSets, ...budgets]) {
-      const { metadata, status, spec } = object;
-      const seen = Number(status?.observedGeneration ?? 0);
-      if (seen < (metadata.generation ?? 0))
-        return `${metadata.name}: its controller has not seen the newest spec`;
-      if (!spec?.minReadySeconds) continue;
-      if (Number(status?.readyReplicas ?? 0) !== Number(status?.availableReplicas ?? 0))
-        return `${metadata.name}: minReadySeconds`;
-    }
-    const taints = new Map<string, Set<string>>();
-    for (const { metadata, spec } of nodes) {
-      const list = (spec?.taints ?? []) as { key: string; effect: string }[];
-      const keys = new Set(
-        list.filter(({ key }) => key === 'node.kubernetes.io/unreachable').map(({ effect }) => effect),
-      );
-      taints.set(metadata.name, keys);
-      const isFailed = this.#failed.has(metadata.name);
-      if (isFailed ? keys.size < 2 : list.some(({ key }) => /unreachable|not-ready/.test(key)))
-        return `${metadata.name}: its taints are not up to date`;
-      if (Boolean(spec?.unschedulable) !== list.some(({ key }) => key === 'node.kubernetes.io/unschedulable'))
-        return `${metadata.name}: cordon`;
-    }
-    for (const pod of pods) {
-      const { metadata, spec, status } = pod;
-      const name = `${metadata.namespace}/${metadata.name}`;
-      if (metadata.annotations?.[MARK.frozen]) {
-        if (!metadata.deletionTimestamp && this.#mustLeave(pod))
-          return `${name}: waits for its eviction from a dead node`;
-        if (isPodReady(pod)) return `${name}: is not marked as unready yet`;
-        continue;
-      }
-      if (metadata.deletionTimestamp) return `${name}: stops`;
-      if (!spec?.nodeName) continue;
-      const isBroken = metadata.annotations?.[MARK.broken] !== undefined;
-      if (isBroken ? status?.phase !== 'Running' : !isPodReady(pod)) return `${name}: starts`;
-    }
-    return null;
-  }
-
-  #mustLeave({ spec }: KubeObject): boolean {
-    const tolerations = (spec?.tolerations ?? []) as {
-      key?: string;
-      effect?: string;
-      tolerationSeconds?: number;
-    }[];
-    const matching = tolerations.filter(
-      ({ key, effect }) =>
-        (!key || key === 'node.kubernetes.io/unreachable') && (!effect || effect === 'NoExecute'),
-    );
-    return matching.every(({ tolerationSeconds }) => tolerationSeconds !== undefined);
-  }
+function podsOn(node: string, pods: KubeObject[]): KubeObject[] {
+  return pods.filter(({ spec }) => spec?.nodeName === node);
 }
 
 /** The pods that `kubectl drain --ignore-daemonsets --force` wants to get rid of. */
-export function podsToDrain({ pods }: Everything, node: string): KubeObject[] {
-  return pods.filter(({ metadata, spec }) => {
-    const owner = metadata.ownerReferences?.find((reference) => reference.controller);
-    return spec?.nodeName === node && owner?.kind !== 'DaemonSet';
-  });
+function podsToDrain({ pods }: Everything, node: string): KubeObject[] {
+  return podsOn(node, pods).filter(
+    ({ metadata }) =>
+      metadata.ownerReferences?.find((reference) => reference.controller)?.kind !== 'DaemonSet',
+  );
 }
 
-/** The part of the cluster that belongs to one namespace, in the form that a snapshot needs. */
-export function observe(everything: Everything, namespace: string): Observed {
-  const own = (objects: KubeObject[]) => objects.filter(({ metadata }) => metadata.namespace === namespace);
+/** The part of the cluster that belongs to some namespaces, in the form that a snapshot needs. */
+export function observe(everything: Everything, namespaces: ReadonlySet<string>): Observed {
+  const own = (objects: KubeObject[]) =>
+    objects.filter(({ metadata }) => namespaces.has(metadata.namespace!));
   const withKind = (objects: KubeObject[], kind: string) =>
     own(objects).map((object) => ({ ...object, kind }));
   return {
