@@ -224,7 +224,7 @@ class FixFinder {
     for (const changes of combinations(listCandidates(group, current))) {
       if (!this.#hasAllowance()) return fallback ?? nothing(false);
       const changed = applyAll(changes, current);
-      const judgement = this.#judgeChange(current, changed, ids, later);
+      const judgement = this.#judgeChange(current, changed, ids, later, fallback !== null);
       const isLikelyOnly = judgement.verdict === 'only-likely';
       if (judgement.verdict === 'holds' || (isLikelyOnly && !fallback)) {
         const choice = {
@@ -265,9 +265,10 @@ class FixFinder {
     changed: Manifests,
     ids: ReadonlySet<string>,
     later: ReadonlySet<string>,
+    onlyBetter: boolean,
   ): Judgement {
     const alone = this.#judgeWithRollout(current, this.#select(changed, ids));
-    if (!isGood(alone.verdict)) return alone;
+    if (!isGood(alone.verdict) || (onlyBetter && alone.verdict !== 'holds')) return alone;
     const around = this.#around(ids, changed);
     const met = [...idsOf(around)];
     if (met.length === ids.size || met.some((id) => later.has(id))) return alone;

@@ -106,15 +106,19 @@ export class Runner {
   #searchBlockedDrains(likelyOnly: boolean): void {
     const { model } = this.#options;
     const single = this.#searched.filter(({ ways }) => ways.some(isStuckDrain));
-    const circles = this.#searchDeadlocks(likelyOnly);
+    const latent = this.#latentBlockers(likelyOnly);
+    const circles = this.#searchDeadlocks(latent, likelyOnly);
     for (const own of this.#searched) {
-      const others = single.filter((blocker) => blocker !== own);
+      const alone = single.filter((blocker) => blocker !== own);
+      // Next to a node that stays closed these block a second drain.
+      const others = alone.length > 0 ? [...new Set([...alone, ...latent])].filter((one) => one !== own) : [];
       const foreign = circles.filter((members) => !members.includes(own));
       if (others.length + foreign.length === 0 || this.#isDone()) continue;
       if (!own.ways.some(needsDrainDone) && !needsClosedNode(own.group, this.#nodes, model)) continue;
       // Each open drain needs only one group that blocks it.
       const size = Math.min(model.parallelDrains, others.length);
-      const sets = [...(size > 0 ? subsets(others, size) : []), ...foreign];
+      const mixed = size > 0 ? subsets(others, size) : [];
+      const sets = [...mixed.filter((set) => set.some((one) => alone.includes(one))), ...foreign];
       const verdict = new JointVerdict(own);
       for (const blockers of sets) this.#searchWith(verdict, blockers, likelyOnly);
       // Any of the other groups can stop a drain that has to end in such a way.
@@ -147,18 +151,10 @@ export class Runner {
 
   /**
    * Two drains at the same time can wait for each other: a pod of one group holds up the first and needs the node of
-   * the second, and with another group it is the other way round. No group shows that alone. But each of them gets
-   * stuck alone when a drained node stays closed, so only groups that do are searched together.
+   * the second, and with another group it is the other way round. No group shows that alone.
    */
-  #searchDeadlocks(likelyOnly: boolean): Searched[][] {
+  #searchDeadlocks(candidates: Searched[], likelyOnly: boolean): Searched[][] {
     const { model } = this.#options;
-    if (model.parallelDrains < 2 || model.drainedNodes === 'stay' || this.#searched.length < 2) return [];
-    const closing = { ...model, drainedNodes: 'stay' as const };
-    const candidates = this.#searched.filter(({ group }) => {
-      if (this.#isDone()) return false;
-      const { result } = this.#search(group, likelyOnly, this.#allowance.half(), closing);
-      return !result.complete || result.ways.some(isStuckDrain);
-    });
     const found: Searched[][] = [];
     // More than two drains can form longer circles.
     const all = candidates.length < 2 ? [] : [candidates];
@@ -182,6 +178,18 @@ export class Runner {
       found.push(members);
     }
     return found;
+  }
+
+  /** Groups that hold up a drain as soon as another drained node stays closed. */
+  #latentBlockers(likelyOnly: boolean): Searched[] {
+    const { model } = this.#options;
+    if (model.parallelDrains < 2 || model.drainedNodes === 'stay' || this.#searched.length < 2) return [];
+    const closing = { ...model, drainedNodes: 'stay' as const };
+    return this.#searched.filter(({ group }) => {
+      if (this.#isDone()) return false;
+      const { result } = this.#search(group, likelyOnly, this.#allowance.half(), closing);
+      return !result.complete || result.ways.some(isStuckDrain);
+    });
   }
 
   /** Returns the rest of a group when one of its workloads cannot start. */
