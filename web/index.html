@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>unlucky in your browser</title>
+    <meta
+      name="description"
+      content="Paste your Kubernetes manifests. The page plays through every order of deploys, drains and dead nodes, and shows the shortest one that takes your service down."
+    />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="page.css" />
+    <script type="module" src="page.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <a class="name" href="https://github.com/JustinRaver/unlucky">unlucky</a>
+      <nav aria-label="Project">
+        <a href="https://github.com/JustinRaver/unlucky#readme">README</a>
+        <a href="https://github.com/JustinRaver/unlucky/blob/main/docs/DESIGN.md">Design</a>
+        <a href="https://github.com/JustinRaver/unlucky/tree/main/scenarios">Scenarios</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="opening">
+        <h1 id="claim">What takes your service down?</h1>
+        <p>
+          unlucky plays through every order of ordinary events in a Kubernetes cluster: deploys, drains, a
+          dead node. If a service can go down, it shows the shortest way there and the smallest change that
+          prevents it. It searches while you type. <span id="origin"></span>
+        </p>
+      </section>
+
+      <section class="bench" aria-label="Try it">
+        <div class="source">
+          <div class="box">
+            <div class="bar">
+              <label for="example">Example</label>
+              <select id="example"></select>
+              <label class="file"
+                >Open files<input id="files" type="file" accept=".yaml,.yml,.json" multiple
+              /></label>
+              <button id="share" type="button">Copy link</button>
+            </div>
+            <div class="editor">
+              <div class="scroll">
+                <pre class="numbers" aria-hidden="true"></pre>
+                <div class="text">
+                  <pre class="paint" aria-hidden="true"></pre>
+                  <textarea
+                    id="code"
+                    spellcheck="false"
+                    autocapitalize="off"
+                    autocomplete="off"
+                    autocorrect="off"
+                    wrap="off"
+                    aria-label="Kubernetes manifests in YAML"
+                  ></textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+          <form id="options" class="options">
+            <fieldset id="cluster">
+              <legend>The cluster</legend>
+              <p>
+                <label><input type="number" name="nodes" min="1" max="12" /> nodes</label>
+                <label>in <input type="number" name="zones" min="1" max="6" /> zones,</label>
+                <label>each with <input type="text" name="cpu" size="4" placeholder="any" /> CPU</label>
+                <label>and <input type="text" name="memory" size="5" placeholder="any" /> memory</label>
+              </p>
+            </fieldset>
+            <fieldset>
+              <legend>What may happen</legend>
+              <p>
+                <label>At most <input type="number" name="budget" min="0" max="4" /> events,</label>
+                <label
+                  ><input type="number" name="failureBudget" min="0" max="3" /> of them failures, from:</label
+                >
+              </p>
+              <p class="events">
+                <label><input type="checkbox" name="events" value="rollout" /> deploy</label>
+                <label><input type="checkbox" name="events" value="bad-rollout" /> broken deploy</label>
+                <label><input type="checkbox" name="events" value="drain" /> drain</label>
+                <label><input type="checkbox" name="events" value="node-failure" /> node failure</label>
+                <label><input type="checkbox" name="events" value="zone-failure" /> zone failure</label>
+                <label><input type="checkbox" name="events" value="crash" /> crash</label>
+                <label><input type="checkbox" name="events" value="scale-down" /> scale down</label>
+                <label><input type="checkbox" name="events" value="scale-up" /> scale up</label>
+              </p>
+            </fieldset>
+            <details>
+              <summary>More</summary>
+              <p>
+                <label
+                  >A service is up with <input type="number" name="minReady" min="1" max="20" /> ready pods or
+                  more.</label
+                >
+                <label
+                  >At most <input type="number" name="parallelDrains" min="1" max="4" /> drains at the same
+                  time.</label
+                >
+                <label
+                  >The scheduler takes
+                  <select name="placement">
+                    <option value="likely-first">nodes that it prefers, then any</option>
+                    <option value="likely">only nodes that it prefers</option>
+                    <option value="any">any node that fits</option>
+                  </select></label
+                >
+                <label
+                  >A node that failed
+                  <select name="nodesReturn">
+                    <option value="true">comes back</option>
+                    <option value="false">stays away</option>
+                  </select></label
+                >
+                <label
+                  >After its drain, a node
+                  <select name="drainedNodes">
+                    <option value="return">takes pods again</option>
+                    <option value="stay">stays cordoned</option>
+                    <option value="leave">is deleted</option>
+                  </select></label
+                >
+              </p>
+            </details>
+          </form>
+        </div>
+
+        <div class="result" id="result"></div>
+        <p id="status" class="unseen" role="status"></p>
+      </section>
+
+      <section class="notes">
+        <div>
+          <h2>How it knows</h2>
+          <p>
+            The rules of the scheduler, the eviction API, the disruption budgets and the workload controllers
+            are written down as a model. The search visits every state that the events can lead to, so the way
+            that it shows is a shortest one, and "nothing found" is about every order within the bounds.
+          </p>
+          <p>
+            <a href="https://github.com/JustinRaver/unlucky#how-it-is-checked">The model is compared</a> with
+            the real controllers of Kubernetes.
+          </p>
+        </div>
+        <div>
+          <h2>On the command line</h2>
+          <p>
+            It reads folders, the output of <code>helm template</code>, or the nodes and objects of a running
+            cluster, and it can repeat what it found on a real control plane.
+          </p>
+          <pre class="command">
+unlucky fix k8s/
+unlucky replay k8s/</pre>
+        </div>
+        <div>
+          <h2>In every pull request</h2>
+          <p>
+            The GitHub action marks the lines that make an outage possible. It needs no cluster and takes
+            seconds.
+          </p>
+          <pre class="command">
+- uses: JustinRaver/unlucky@v1
+  with:
+    path: k8s/</pre>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Nothing that you type leaves your browser. unlucky is free software under the
+        <a href="https://github.com/JustinRaver/unlucky/blob/main/LICENSE">MIT licence</a>.
+      </p>
+    </footer>
+  </body>
+</html>

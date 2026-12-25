@@ -119,8 +119,8 @@ kind: PodDisruptionBudget
 metadata:
   name: web # one for all
 spec:
-  selector: {matchLabels: {app: web}}
   maxUnavailable: 1
+  selector: {matchLabels: {app: web}}
 ---
 apiVersion: apps/v1
 kind: Deployment

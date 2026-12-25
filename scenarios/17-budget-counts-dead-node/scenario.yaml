@@ -1,0 +1,7 @@
+title: A budget still counts the pod on a node that has just died, so a drain takes the last ready one
+source: https://kubernetes.io/docs/concepts/architecture/nodes/#node-controller
+flags: --nodes 6 --zones 3
+expect:
+  kind: outage
+  object: Service/web
+  events: 2

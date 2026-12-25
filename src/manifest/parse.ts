@@ -33,6 +33,12 @@ export interface SourceObject {
 
 const WORKLOAD_KINDS: readonly string[] = ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Pod'];
 
+/** Without one there is nothing that could go down. */
+export function requireWorkload({ workloads }: Manifests): void {
+  if (workloads.length > 0) return;
+  throw new InputError('the manifests contain no Deployment, StatefulSet, DaemonSet, ReplicaSet or Pod');
+}
+
 export function parseManifests(files: SourceFile[]): Manifests {
   const manifests: Manifests = {
     workloads: [],

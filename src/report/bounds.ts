@@ -63,7 +63,7 @@ export function describeBounds({ bounds, checked }: Pick<Report, 'bounds' | 'che
   if (bounds.placement === 'any') parts.push('every possible placement counts');
   parts.push(...describeMinimums(checked));
   return (
-    `Searched ${count(states, 'state')} in ${seconds.toFixed(1)} s${complete ? '' : ' (not finished)'}: ` +
+    `Searched ${count(states, 'state')} in ${seconds < 0.05 ? 'less than 0.1' : seconds.toFixed(1)} s${complete ? '' : ' (not finished)'}: ` +
     `${parts.join('; ')}.`
   );
 }

@@ -36,6 +36,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "bundle": "node tools/bundle.mjs",
+    "page": "node tools/bundle.mjs && node tools/page.mjs",
     "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test 'test/*.test.ts'",

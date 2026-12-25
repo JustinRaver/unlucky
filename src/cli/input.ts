@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { chooseNodes } from '../manifest/cluster.ts';
 import { InputError } from '../manifest/errors.ts';
-import { parseManifests, type SourceFile } from '../manifest/parse.ts';
+import { parseManifests, requireWorkload, type SourceFile } from '../manifest/parse.ts';
 import type { Manifests, NodeSpec } from '../manifest/types.ts';
 import type { Arguments } from './args.ts';
 
@@ -30,9 +30,7 @@ export function readInput(args: Arguments): Input {
   if (args.context !== null && args.paths.length === 0) files.push(readObjects(args));
   if (files.length === 0) throw new InputError(`no .yaml, .yml or .json file in ${args.paths.join(', ')}`);
   const manifests = parseManifests(files);
-  if (manifests.workloads.length === 0) {
-    throw new InputError('the manifests contain no Deployment, StatefulSet, DaemonSet, ReplicaSet or Pod');
-  }
+  requireWorkload(manifests);
   return { files, manifests, nodes: readNodes(args, manifests) };
 }
 
