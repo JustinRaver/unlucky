@@ -1,0 +1,61 @@
+# Repeats all measurements of the README, on cases that nobody has seen before.
+name: Evidence
+on:
+  workflow_dispatch:
+    inputs:
+      first-seed:
+        description: Each job takes 1,000,000 seeds for itself, starting here
+        default: '100000000'
+permissions:
+  contents: read
+env:
+  FIRST_SEED: ${{ inputs.first-seed }}
+
+jobs:
+  control-plane:
+    name: conformance and replay, part ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: echo "FIRST=$((FIRST_SEED + ${{ matrix.part }} * 1000000))" >> "$GITHUB_ENV"
+      - run: npm run conformance -- --from $FIRST --cases 150 --clusters 2 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - run: node bench/replay.ts --from $FIRST --findings 30 --clusters 2 | tee -a "$GITHUB_STEP_SUMMARY"
+        if: always()
+        shell: bash
+
+  model:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: the shortcut for the cluster loses nothing
+            run: node bench/shortcuts.ts --shortcut reduction --cases 5000 --seed
+          - name: the shortcut for groups loses nothing
+            run: node bench/shortcuts.ts --shortcut groups --cases 10000 --seed
+          - name: the printed patches hold
+            run: node bench/patches.ts --cases 5000 --seed
+          - name: linters
+            run: 'node bench/linters/run.mjs #'
+          - name: speed
+            run: 'npm run bench #'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: ${{ matrix.run }} "$FIRST_SEED" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

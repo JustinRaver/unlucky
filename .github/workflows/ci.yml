@@ -1,0 +1,80 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests, Node ${{ matrix.node }}, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        node: [24, 26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  bundle:
+    name: the command in one file, and the page
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run page
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle
+          path: dist/*.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: build/site
+
+  old-node:
+    name: the file runs with Node ${{ matrix.node }}
+    needs: bundle
+    strategy:
+      matrix:
+        node: [20, 22]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundle
+          path: dist
+      - run: |
+          cd scenarios/11-scale-down-breaks-spread
+          options='--allow scale-down,zone-failure --nodes 4 --zones 2'
+          node ../../dist/unlucky.mjs $options fixed.yaml
+          node ../../dist/unlucky.mjs $options broken.yaml || [ $? = 1 ]
+
+  control-plane:
+    name: compared with a real control plane
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: npm run conformance -- --cases 50 --clusters 2
+      - run: node bench/replay.ts --findings 12 --clusters 2
