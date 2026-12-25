@@ -36,6 +36,7 @@ export interface ModelWorkload {
   ordinals: number;
   autoscaler: Autoscaler | null;
   replicaChoices: number[];
+  mostReplicas: number;
   priority: number;
   preempts: boolean;
   requests: Float64Array;
@@ -117,7 +118,8 @@ export function compileWorld(
           entry.targetName === spec.name,
       ) ?? null;
     const replicaChoices = initialReplicas(spec, autoscaler);
-    const ordinals = spec.kind === 'StatefulSet' ? Math.max(1, ...replicaChoices, spec.replicas) : 1;
+    const mostReplicas = Math.max(...replicaChoices, spec.replicas, spec.scaledTo ?? 0);
+    const ordinals = spec.kind === 'StatefulSet' ? Math.max(1, mostReplicas) : 1;
     const firstKind = kinds.length;
     for (let revision = 0; revision < revisions; revision++) {
       for (let ordinal = 0; ordinal < ordinals; ordinal++) kinds.push({ workload: index, revision, ordinal });
@@ -130,6 +132,7 @@ export function compileWorld(
       ordinals,
       autoscaler,
       replicaChoices,
+      mostReplicas,
       priority,
       preempts,
       requests: toVector(spec.template.requests, resourceNames),

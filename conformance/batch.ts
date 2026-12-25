@@ -67,6 +67,12 @@ class Running {
     this.case = own;
     this.namespaces = new Set(own.namespaces);
     const manifests = parseManifests([own.file]);
+    manifests.workloads.forEach((workload, index) => {
+      const sizes = own.events.flatMap((event) =>
+        event.kind === 'scale' && event.workload === index ? [event.replicas] : [],
+      );
+      workload.scaledTo = Math.max(0, ...sizes);
+    });
     const rollouts = own.events.filter(({ kind }) => kind === 'rollout' || kind === 'bad-rollout').length;
     const make = (races: boolean) => {
       const options = {

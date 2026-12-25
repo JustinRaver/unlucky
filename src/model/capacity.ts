@@ -86,21 +86,17 @@ function demand({ workloads, options }: Cluster, resource: number, changes: numb
   let largestGrowth = 0;
   for (const workload of workloads) {
     const request = workload.requests[resource]!;
-    total += request * (workload.spec.kind === 'DaemonSet' ? nodes : mostReplicas(workload));
+    total += request * (workload.spec.kind === 'DaemonSet' ? nodes : workload.mostReplicas);
     largestGrowth = Math.max(largestGrowth, request * growth(workload, options));
   }
   return total + changes * largestGrowth;
-}
-
-function mostReplicas({ replicaChoices, spec }: ModelWorkload): number {
-  return Math.max(...replicaChoices, spec.replicas);
 }
 
 /** By how much one event can raise the wanted sizes of the ReplicaSets of a workload, all steps after it included. */
 function growth(workload: ModelWorkload, { events }: ModelOptions): number {
   const { spec, autoscaler } = workload;
   if (spec.kind !== 'Deployment' && spec.kind !== 'ReplicaSet') return 0;
-  const most = mostReplicas(workload);
+  const most = workload.mostReplicas;
   const scaled = autoscaler ? most + (spec.kind === 'Deployment' ? resolveFenceposts(spec, most)[0] : 0) : 0;
   // A new version may start all its pods, and the old one after a revert, too. The size from the manifest can make
   // the autoscaler raise all sizes again.

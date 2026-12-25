@@ -88,6 +88,8 @@ export interface Workload {
   template: PodTemplate;
   /** The template of the pods that already run, while a changed manifest is applied. */
   oldTemplate?: PodTemplate;
+  /** Set by the comparison with a real cluster, which also scales past the limits of an autoscaler. */
+  scaledTo?: number;
   /** `matchLabels` of the selector; empty for a Pod. */
   selectorLabels: Labels;
   minReadySeconds: number;
