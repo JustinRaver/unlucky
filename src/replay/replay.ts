@@ -162,10 +162,14 @@ export class Replay {
     // Before a change some pods can wait for a node; the change may give them one.
     const running = this.#stepper.newState();
     running.copyFrom(state);
-    for (let i = running.count - 1; i >= 0; i--)
-      if (codec.phase(running.pods[i]!) === Phase.Unscheduled) running.removeAt(i);
+    const waiting: number[] = [];
+    for (let i = running.count - 1; i >= 0; i--) {
+      if (codec.phase(running.pods[i]!) !== Phase.Unscheduled) continue;
+      waiting.push(running.pods[i]!);
+      running.removeAt(i);
+    }
     const order = placementOrder(this.#stepper, running);
-    const byOrdinal = isByOrdinal(this.#stepper, order);
+    const byOrdinal = isByOrdinal(this.#stepper, order, waiting);
     const adopting: KubeObject[] = [];
     const later = new Map<ModelWorkload, KubeObject>();
     const own = new Set(
@@ -219,8 +223,8 @@ export class Replay {
     for (const pod of order) {
       await createWorkload(this.#stepper.workloadOf(pod));
       const target = this.#stepper.workloadOf(pod).spec.kind === 'DaemonSet' ? codec.node(pod) : -1;
-      const waiting = codec.pack(codec.kind(pod), target, Phase.Unscheduled);
-      if (!isBoundAtBirth(this.#stepper, pod)) await this.#place(waiting, codec.node(pod));
+      const created = codec.pack(codec.kind(pod), target, Phase.Unscheduled);
+      if (!isBoundAtBirth(this.#stepper, pod)) await this.#place(created, codec.node(pod));
       await this.#markPod(codec.pack(codec.kind(pod), codec.node(pod), Phase.Bound), MARK.start);
       if (this.#stepper.workloadOf(pod).spec.minReadySeconds > 0)
         await this.#age(codec.withPhase(pod, Phase.Ready));

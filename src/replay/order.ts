@@ -17,16 +17,15 @@ export function placementOrder(stepper: Stepper, target: State): number[] {
   return order;
 }
 
-/** Whether each StatefulSet gets its pods in the order of their ordinals. */
-export function isByOrdinal(stepper: Stepper, order: number[]): boolean {
+/** Whether each StatefulSet gets its pods in the order of their ordinals, and none before one that `waiting` names. */
+export function isByOrdinal(stepper: Stepper, order: number[], waiting: number[] = []): boolean {
   const ordinalOf = (pod: number) => stepper.world.kinds[stepper.codec.kind(pod)]!.ordinal;
-  return order.every((pod, index) =>
-    order
-      .slice(0, index)
-      .every(
-        (other) =>
-          stepper.workloadOf(other) !== stepper.workloadOf(pod) || ordinalOf(other) <= ordinalOf(pod),
-      ),
+  const isBefore = (first: number, second: number) =>
+    stepper.workloadOf(first) !== stepper.workloadOf(second) || ordinalOf(first) <= ordinalOf(second);
+  return order.every(
+    (pod, index) =>
+      order.slice(0, index).every((other) => isBefore(other, pod)) &&
+      waiting.every((other) => isBefore(pod, other)),
   );
 }
 
