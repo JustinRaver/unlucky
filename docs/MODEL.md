@@ -115,6 +115,7 @@ unlucky prints a note for each field in your manifests that it does not know. By
   even if one pod cannot carry the traffic. Use `--min` for that;
 - the time between two actions of controllers, unless `--races` is on. With it, the eviction API may see a
   budget that is some milliseconds old, and machines that fail together can be noticed one after the other;
+- the time between two deletions of the same controller; see the known differences below;
 - the moment in which a machine comes back: the node is ready and its old pods are gone in one step, so no new pod is
   placed in between;
 - the map `disruptedPods` in the status of a budget: an eviction and the deletion are one step;
@@ -166,6 +167,20 @@ The comparison counts a case here only when everything that the difference canno
   have caches of their own. A pod that tolerates `node.kubernetes.io/unreachable` for 0 seconds is deleted and replaced
   at once, and when the scheduler does not know the taint yet, the new pod goes to the same dead node, and so on. The
   comparison accepts only pods that are younger than the taint of their node.
+- **A new pod can take a place between two deletions.** When a controller deletes several pods, the model marks all of
+  them in one step. Kubernetes deletes them one after the other, and the scheduler can place a new pod in between. A
+  stopping pod does not count in a topology spread, so a node can be allowed after the first deletion and forbidden
+  after the second. This happens after the failure of a machine, and also with a smaller size and with a rollout that
+  removes several pods at once. The eviction API takes one pod at a time, so a drain does not have this difference.
+  - Kubernetes can place a pod that waits in the model, and can put more pods on one node than the model does;
+  - such a pod can take the room that another workload needs, or the node with all these pods can fail next, so
+    **unlucky can miss an outage there**, also with `--races`. An experiment let the model delete pods one by one, after
+    the failure of a machine and in rollouts and scale-downs of Deployments, ReplicaSets and DaemonSets. It found
+    no further outage in some 9,000 random clusters.
+
+  The comparison repeats the event in the model with single deletions, with all other steps in between, and accepts
+  exactly those states.
+
 - **`nodeAffinityPolicy: Ignore` is not part of the comparison**, because the cases share a cluster and the
   scheduler would see the nodes of the others. Unit tests cover it.
 - **Quotas count a stopping pod on a dead node for up to 5 minutes longer.** The comparison makes the pause of
