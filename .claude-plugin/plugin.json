@@ -1,0 +1,11 @@
+{
+  "name": "unlucky",
+  "version": "1.0.0",
+  "description": "Finds the shortest chain of ordinary events that takes a Kubernetes service down.",
+  "author": {
+    "name": "Justin Raver",
+    "url": "https://github.com/JustinRaver"
+  },
+  "homepage": "https://github.com/JustinRaver/unlucky",
+  "license": "MIT"
+}

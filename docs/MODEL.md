@@ -77,15 +77,15 @@ before somebody paused it.
 ## A change of the manifests
 
 With `--before` a cluster runs the old manifests, in every state in which it can have come to rest, also with pods that
-wait for a node. Then the new manifests replace the old ones. That is one moment and no event, so the budget of events is
-the same as without a change, and the search goes on from there.
+wait for a node. Then the new manifests replace the old ones. That is one moment and no event, so the budget of events
+is the same as without a change, and the search goes on from there.
 
 - **Pod template.** Another template makes a new version, and the pods that run keep the old requests, rules,
   tolerations, labels and priority until they are replaced. The texts of the templates are compared, so a new image or
   another variable counts as well, and so does another way to write the same thing. With `OnDelete` or `paused` no
   rollout starts. A ReplicaSet and a DaemonSet with `maxSurge` keep the old template, with a note.
-- **Replicas.** The number in the new manifest counts, also when an autoscaler had set another one. Without the field the
-  number stays as it is, unless the old manifest had it: then `kubectl apply` removes it, and the default is 1
+- **Replicas.** The number in the new manifest counts, also when an autoscaler had set another one. Without the field
+  the number stays as it is, unless the old manifest had it: then `kubectl apply` removes it, and the default is 1
   ([source](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling)).
 - **Strategy, budgets, services, quotas and autoscalers** count in their new form from this moment on.
 - **An object that only the new manifests have** appears. A Service that has no ready pods before the change and right
@@ -122,8 +122,8 @@ these two steps.
   cannot make it wait. The argument is in [`src/model/capacity.ts`](../src/model/capacity.ts).
 - One influence stays between groups: a drain that a pod of one group blocks for ever keeps the node closed for the
   others. Where that can matter, both groups get a search together. With `--drains 2` or more, two drains can also wait
-  for each other because of two groups, so the groups that can take part in this are searched together, too, also when one of them
-  blocks its drain only because the other node never opens again.
+  for each other because of two groups, so the groups that can take part in this are searched together, too, also when
+  one of them blocks its drain only because the other node never opens again.
 - States that differ only in the names of equal nodes or in revision numbers count as one.
 - Controllers act before the scheduler, unless `--races` is on.
 - When no rule tells the nodes of a zone apart, one node stands for all that no event has touched. This keeps
@@ -131,9 +131,9 @@ these two steps.
   always takes every node of the real zone.
 
 `node bench/shortcuts.ts` compares both shortcuts with one search of everything on the full cluster, for random
-manifests on random clusters. The last run, on seeds that were not used while fixing: 6,000 cases for the simplified cluster
-(seeds 9000001 to 9062615) and 10,000 for the groups (13000001 to 13072042), 0 differences. Earlier runs found errors,
-among them a third group that loses its node because two others hold up two drains; each one has a test now.
+manifests on random clusters. The [README](../README.md#how-it-is-checked) has the numbers of the public run. Earlier
+runs found errors, among them a third group that loses its node because two others hold up two drains; each one has a
+test now.
 
 ## What is not modelled
 
@@ -166,7 +166,14 @@ the control plane is idle, and checks that the real state is one of those that t
 
 About a quarter of the cases begin with a change of their manifests, in one step: other requests, anti-affinity, spread,
 node selector or tolerations in the pod template, another number of replicas, another strategy or another budget. All
-later events follow on top of it. Objects that come or go with a change are not in these random cases; unit tests cover them.
+later events follow on top of it. Objects that come or go with a change are not in these random cases; unit tests cover
+them.
+
+The last public run ([51870840344](https://github.com/JustinRaver/unlucky/actions/runs/51870840344)) compared 1,500
+cases that were not used before, 294 of them with another pod template and 73 with other changes. Of 7,732 settled
+states none was impossible in the model. 13 cases show one of the differences below: 11 an old budget status, 1 a quota
+that let in too many pods, and 1 a pod that was placed between two deletions. 19 cases were too large to list every
+state that the model allows.
 
 ### Known differences
 
@@ -191,14 +198,14 @@ The comparison counts a case here only when everything that the difference canno
   the largest sizes. The comparison repeats the event in the model with a budget that sleeps until a pod changes, and
   accepts exactly those states.
 
-- **A quota can let in one pod too many.** The quota controller adds up the pods in its cache. When that misses
-  a pod that has just been created, it writes a usage that is too low
+- **A quota can let in one pod too many.** The quota controller adds up the pods in its cache. When that misses a pod
+  that has just been created, it writes a usage that is too low
   ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/resourcequota/resource_quota_controller.go)).
   The comparison makes this more frequent, because it recalculates quotas every 3 seconds.
-- **A StatefulSet can replace a pod twice in one rollout.** Its controller deletes pods by name, without their
-  UID ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go)).
-  When its cache still shows the old pod, it deletes the new one that has just taken the name. The model replaces
-  each pod once, also with `--races`.
+- **A StatefulSet can replace a pod twice in one rollout.** Its controller deletes pods by name, without their UID
+  ([source](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/statefulset/stateful_pod_control.go)).
+  When its cache still shows the old pod, it deletes the new one that has just taken the name. The model replaces each
+  pod once, also with `--races`.
 - **The scheduler can put a pod on a dead node that has just got its taint.** The eviction controller and the scheduler
   have caches of their own. A pod that tolerates `node.kubernetes.io/unreachable` for 0 seconds is deleted and replaced
   at once, and when the scheduler does not know the taint yet, the new pod goes to the same dead node, and so on. The
@@ -259,5 +266,7 @@ In three more cases it says that it cannot repeat the story, and does not count 
 - a rollout of a DaemonSet takes its pods in random order, and it took others than in the story;
 - a `nodeName` points to a node that somebody deleted, so Kubernetes creates and deletes the pods for ever.
 
-`node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on
-the real control plane.
+`node bench/replay.ts` does this for random manifests: the search finds the smallest chains, and one of them runs on the
+real control plane. In the last public run, 293 of 293 chains could be repeated: 181 outages, 62 stuck workloads, 30
+stuck rollouts and 20 stuck drains. The chains contain 92 failures of machines and 82 of zones, 78 changes of manifests,
+66 drains, 21 crashes, 19 broken releases, 12 rollouts and 4 scale-ups.

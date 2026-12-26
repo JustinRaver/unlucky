@@ -168,6 +168,18 @@ jobs:
           before: .base/k8s
 ```
 
+## For coding agents
+
+[skills/unlucky](skills/unlucky/SKILL.md) tells an agent when to use unlucky, which questions to ask about the cluster,
+how to read the result, and how to check the repair. In Claude Code:
+
+```
+/plugin marketplace add JustinRaver/unlucky
+/plugin install unlucky@unlucky
+```
+
+Other agents that know [skills](https://agentskills.io) can use the same folder.
+
 ## Cluster file
 
 ```yaml
@@ -189,25 +201,58 @@ a node takes 110 pods. `Node` objects among the manifests work as well.
 
 ## How it is checked
 
-The numbers come with the first release.
+Everything here was measured in public with [the workflow "Evidence"](.github/workflows/evidence.yml), and the numbers
+are from [run 51870840344](https://github.com/JustinRaver/unlucky/actions/runs/51870840344). Its random cases were new:
+none of them was used while fixing.
 
 **Is every chain real?** `node bench/replay.ts` takes random manifests, lets the search find the smallest chains and
-repeats one of them on a control plane of Kubernetes v1.36.1. This control plane is
-[kwok](https://kwok.sigs.k8s.io): the real API server, scheduler and controllers, but no containers. The replay also
+repeats one of them on a control plane of Kubernetes v1.36.1. In the run, 293 of 293 happened there as well: 181
+outages, 62 workloads whose pods can never start, and 30 rollouts and 20 drains that can never end. This control plane
+is [kwok](https://kwok.sigs.k8s.io): the real API server, scheduler and controllers, but no containers. The replay also
 steers it to follow the story: it chooses among the nodes that the scheduler allows, and among equal pods that a
 controller may delete.
 
 **Does the model allow what Kubernetes does?** `npm run conformance` runs random workloads and events on both and
-compares every settled state. See [docs/MODEL.md](docs/MODEL.md#comparison-with-a-real-control-plane).
+compares every settled state. In the run it compared 1,500 clusters with 7,732 settled states: 0 differ. 13 of the
+clusters show nothing but a known difference, and 19 were too large to list everything that the model allows. See
+[docs/MODEL.md](docs/MODEL.md#comparison-with-a-real-control-plane).
 
 **Do the shortcuts of the search lose something?** `node bench/shortcuts.ts` compares them with one search of
-everything.
+everything. In the run, one shortcut had the same answers in 5,000 random cases and the other in 10,000, with the same
+number of events.
 
 **Do the fixes hold?** `node bench/patches.ts` writes the printed patches into random manifests, one by one and all
-together, and searches again.
+together, and searches again. In the run it searched 5,000 random cases with a finding: all 1,711 patches and 323 sets
+of patches held. 58 more searches reached their limit, and 177 fixes are instructions without a patch.
+
+**Do linters find the same?** `node bench/linters/run.mjs` gives the broken and the repaired version of the 17
+[scenarios](scenarios) to two linters. kube-score tells 2 of the 17 pairs apart, and kube-linter 3, or 5 with all of its
+checks. That is no surprise and no fault: they check single objects against good practice, which unlucky does not do,
+and most of these outages come from several objects and an order of events.
 
 **How fast is it?** `npm run bench`: a Deployment, a Service and a PodDisruptionBudget with `maxUnavailable: 1`, all
-default events, 2 events at most.
+default events, 2 events at most. "Spread over" is a hard topology spread constraint. On GitHub's standard Linux
+machine:
+
+| Replicas | Nodes | Spread over |     States | Seconds |  Memory | Answer           |
+| -------: | ----: | ----------- | ---------: | ------: | ------: | ---------------- |
+|        2 |     3 | free        |        437 |    0.11 |  105 MB | outage, 1 event  |
+|        3 |     3 | free        |      1,002 |    0.04 |  107 MB | outage, 1 event  |
+|        5 |     5 | free        |      4,546 |    0.14 |  113 MB | outage, 1 event  |
+|        8 |     8 | free        |     19,264 |    1.15 |  157 MB | outage, 1 event  |
+|       10 |    10 | free        |     50,921 |    1.34 |  163 MB | outage, 1 event  |
+|        2 |     3 | zone        |        216 |    0.03 |  106 MB | outage, 2 events |
+|        3 |     3 | zone        |        623 |    0.02 |  105 MB | holds            |
+|        5 |     5 | zone        |    127,018 |    0.60 |  140 MB | holds            |
+|        8 |     8 | zone        |  2,689,185 |   12.45 |  584 MB | holds            |
+|       10 |    10 | zone        |  1,844,854 |    9.33 |  403 MB | holds            |
+|        2 |     3 | node        |        216 |    0.03 |  104 MB | outage, 2 events |
+|        3 |     3 | node        |        623 |    0.02 |  107 MB | holds            |
+|        5 |     5 | node        |     68,963 |    0.38 |  130 MB | outage, 2 events |
+|        8 |     8 | node        |  2,408,662 |   13.71 |  593 MB | holds            |
+|       10 |    10 | node        | 11,149,098 |   61.46 | 1825 MB | unfinished       |
+
+The last search stopped at the default limit of 60 seconds. unlucky then says that it has no proof.
 
 ## Other tools
 
