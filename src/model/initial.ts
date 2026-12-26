@@ -43,8 +43,31 @@ export function settledStates(
 ): Pick<InitialStates, 'states' | 'complete'> {
   const { states, waiting, complete } = placeAll(stepper, mayContinue);
   if (states.length > 0) return { states, complete };
-  const settled = waiting.map((state) => withoutLaterPods(stepper, state));
+  const settled = waiting
+    .filter((state) => isInOrder(stepper, state))
+    .map((state) => withoutLaterPods(stepper, state));
   return { states: [...new Map(settled.map((state) => [keyOf(state), state])).values()], complete };
+}
+
+/** Whether no pod of an ordered StatefulSet has a node while an earlier one waits: it would not exist yet. */
+function isInOrder(stepper: Stepper, state: State): boolean {
+  const { codec, world } = stepper;
+  const pods = Array.from(state.pods.subarray(0, state.count)).filter((pod) => {
+    const { spec } = stepper.workloadOf(pod);
+    return spec.kind === 'StatefulSet' && !spec.parallel;
+  });
+  const isWaiting = (pod: number) => codec.phase(pod) === Phase.Unscheduled;
+  const ordinalOf = (pod: number) => world.kinds[codec.kind(pod)]!.ordinal;
+  return pods.every(
+    (pod) =>
+      isWaiting(pod) ||
+      pods.every(
+        (other) =>
+          !isWaiting(other) ||
+          stepper.workloadOf(other) !== stepper.workloadOf(pod) ||
+          ordinalOf(other) > ordinalOf(pod),
+      ),
+  );
 }
 
 /** An ordered StatefulSet creates no pod as long as an earlier one waits for a node. */

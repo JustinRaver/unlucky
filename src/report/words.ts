@@ -151,6 +151,9 @@ export class Narrator {
       case Step.Schedule:
         return `${pod()} is placed on ${this.nodeName(detail)}${this.#unlikelyNode(before, subject, detail)}`;
       case Step.Preempt:
+        if (victims.length === 0) {
+          return `there is no room for ${pod()}, so the scheduler keeps ${this.nodeName(detail)} for it, where less important pods are already stopping`;
+        }
         return `there is no room for ${pod()}, so the scheduler evicts ${this.#groupPods(before, victims)}${this.#violatedBudgets(before, victims)}`;
       case Step.SyncBudget:
         return `the disruption controller updates the status of PodDisruptionBudget/${world.budgets[subject]!.spec.title}`;
