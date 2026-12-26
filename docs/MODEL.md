@@ -28,6 +28,7 @@ controllers allow.
 The default budget is 2 events, of which 1 may be a failure. The rest follows by itself and is free: a pod gets
 ready, a controller acts, a node is marked as unreachable, a failed or drained node comes back, an autoscaler
 raises a size again. A machine that comes back first completes the deletions that waited for it, and then takes pods.
+Machines that failed together come back together or one after the other, so the first one can get all pods that wait.
 
 A drain waits only for the pods that were on the node when it began, as `kubectl drain` does. A pod that tolerates
 the cordon and lands there later does not count.
@@ -104,6 +105,8 @@ these two steps.
 ## What "no way found" means
 
 - An outage is a state in which a service has fewer ready pods than the minimum (1, or `--min`).
+- A check with `--before` begins with what the old manifests can lead to in an empty cluster. Some pods may wait there;
+  an ordered StatefulSet then has no pod after the first one that waits.
 - "Stuck for ever" is a state from which **no** order of the free steps leads to a finished drain or rollout.
   People can still repair it: delete a pod, change the manifest, add a node. The search takes shortcuts, for example
   only the nodes that the scheduler likes best, so it proves this last state again without any of them.

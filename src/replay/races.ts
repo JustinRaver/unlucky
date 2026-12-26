@@ -1,6 +1,6 @@
-import { type State } from '../model/state.ts';
+import { type State, Word } from '../model/state.ts';
 import type { Stepper } from '../model/stepper.ts';
-import { Step } from '../model/steps.ts';
+import { isController, Step } from '../model/steps.ts';
 import type { TraceStep } from '../search/trace.ts';
 import { sameSnapshot } from './snapshot.ts';
 
@@ -19,6 +19,25 @@ export function isOtherDaemonPod(
     onlyInCluster.every((line) => line.startsWith('pod DaemonSet/')) &&
     sameSnapshot(anyNode(onlyInCluster), anyNode(onlyInModel))
   );
+}
+
+/** Whether the rollout of a DaemonSet chose pods since the last step that the replay did itself. */
+export function hasOpenDaemonChoice(steps: Pick<TraceStep, 'step' | 'victims'>[], index: number): boolean {
+  // The replay holds the pods back from the scheduler.
+  const isOwn = (step: Step) => !isController(step) || step === Step.Schedule || step === Step.Preempt;
+  if (!isOwn(steps[index]!.step)) return false;
+  for (let i = index - 1; i >= 0 && !isOwn(steps[i]!.step); i--) {
+    if (steps[i]!.step === Step.SyncDaemonSet && steps[i]!.victims.length > 0) return true;
+  }
+  return false;
+}
+
+/** Whether a workload wants another number of pods, which the disruption controller does not notice by itself. */
+export function hasNewSize({ world, codec }: Stepper, before: State, after: State): boolean {
+  return world.workloads.some((workload) => {
+    const at = codec.offset(workload) + Word.Replicas;
+    return before.head[at] !== after.head[at];
+  });
 }
 
 export function without(lines: string[], others: string[]): string[] {

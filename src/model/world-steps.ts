@@ -120,7 +120,10 @@ function failureSteps(stepper: Stepper): void {
     if (silent.length > 0) detect(stepper, zone, silent);
     // The last signs of life of two machines can lie on both sides of a pass of the node controller.
     if (world.options.races && silent.length > 1) for (const node of silent) detect(stepper, zone, [node]);
-    if (world.options.nodesReturn) bringBack(stepper, zone, down);
+    if (!world.options.nodesReturn) continue;
+    bringBack(stepper, zone, down);
+    // Machines need different times to start, and the first one that is ready can get all the waiting pods.
+    if (down.length > 1) for (const node of down) bringBack(stepper, zone, [node]);
   }
   // When no node is ready, the node controller blames its own network and stops all evictions:
   // https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/controller/nodelifecycle/node_lifecycle_controller.go handleDisruption

@@ -92,6 +92,23 @@ export class KubeApi {
     return this.request('PATCH', this.path(kind, namespace, name), patch, 'application/json-patch+json');
   }
 
+  async find({ kind, metadata: { namespace = 'default', name } }: KubeObject): Promise<KubeObject | null> {
+    try {
+      return (await this.request('GET', this.path(kind!, namespace, name))) as KubeObject;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /** A pod that is gone already is as good as one that this call deletes. */
+  async deletePod({ metadata }: KubeObject, gracePeriodSeconds: number): Promise<void> {
+    const path = this.path('Pod', metadata.namespace!, metadata.name);
+    await this.request('DELETE', path, { gracePeriodSeconds }).catch((error: unknown) => {
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+    });
+  }
+
   /** Returns the HTTP status: 201 when the pod may go, 429 and 500 when a budget is in the way, 404 when it is gone. */
   async evict(namespace: string, name: string): Promise<{ status: number; message: string }> {
     const eviction = { apiVersion: 'policy/v1', kind: 'Eviction', metadata: { name, namespace } };

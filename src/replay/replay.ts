@@ -13,7 +13,7 @@ import { applyManifests, WORKLOAD_KINDS, workloadOf } from './apply.ts';
 import { Driver, observe, podsOn } from './driver.ts';
 import { clusterNode, clusterObjects, pausedDeployments, relaxPod, versionMarks } from './objects.ts';
 import { isBoundAtBirth, isByOrdinal, placementOrder } from './order.ts';
-import { hasQuotaRace, isOtherDaemonPod, without } from './races.ts';
+import { hasNewSize, hasOpenDaemonChoice, hasQuotaRace, isOtherDaemonPod, without } from './races.ts';
 import { isAged, Release } from './release.ts';
 import {
   isPodReady,
@@ -106,9 +106,14 @@ export class Replay {
     for (let index = 0; index < trace.steps.length && !difference; index++) {
       const step = trace.steps[index]!;
       if (!isController(step.step)) await this.#steerDeletions(before, trace.steps.slice(index));
+      if (hasOpenDaemonChoice(trace.steps, index))
+        await this.#checkDaemonPods(before, trace.steps.slice(0, index));
       await this.#act(before, step).catch((error: unknown) => {
         throw error instanceof MissingPod && hadRace() ? new OtherChoice(QUOTA_RACE) : error;
       });
+      if (step.step === Step.Apply || hasNewSize(this.#stepper, before, step.after)) {
+        for (const namespace of this.#namespaces) await this.#driver.touchBudgets(namespace);
+      }
       const isAtRest = this.#isAtRest(step.after);
       if (isAtRest) difference = await this.#compare(step.after);
       if (difference && isOtherDaemonPod(difference, trace.steps.slice(0, index + 1))) {
@@ -120,6 +125,12 @@ export class Replay {
     const end = difference ? { ending: '', reproduced: false } : await this.#ending();
     if (!end.reproduced && hadRace()) throw new OtherChoice(QUOTA_RACE);
     return { steps, difference, ...end };
+  }
+
+  /** What the scheduler does next depends on the pods that the rollout of a DaemonSet deleted, so look at them first. */
+  async #checkDaemonPods(state: State, steps: TraceStep[]): Promise<void> {
+    const difference = await this.#compare(state, (line) => line.startsWith('pod DaemonSet/'));
+    if (difference && isOtherDaemonPod(difference, steps)) throw new OtherChoice(RANDOM_PODS);
   }
 
   /** Whether a quota keeps some pods out already at the start. */
@@ -302,7 +313,6 @@ export class Replay {
           namespaces: this.#namespaces,
           gated: true,
         });
-        for (const namespace of this.#namespaces) await this.#driver.touchBudgets(namespace);
         return;
       case Step.Rollout:
       case Step.BadRollout:
@@ -319,7 +329,7 @@ export class Replay {
       case Step.AutoscalerRestores: {
         const { spec } = world.workloads[subject]!;
         await api.patch(spec.kind, spec.namespace, spec.name, { spec: { replicas: detail } });
-        return this.#driver.touchBudgets(spec.namespace);
+        return;
       }
       case Step.Drain:
         return this.#driver.drain(nodeName(subject));

@@ -87,8 +87,11 @@ export async function applyManifests(
     if (!isNamespaced(kind!) || (WORKLOAD_KINDS.has(kind!) && !workloadOf(world, object))) continue;
     const path = api.path(kind!, metadata.namespace ?? 'default', metadata.name);
     if (WORKLOAD_KINDS.has(kind!)) {
-      const { metadata: running } = (await api.request('GET', path)) as KubeObject;
-      orphans.add(running.uid!);
+      const running = await api.find(object);
+      // A quota may have refused a Pod for good.
+      if (!running && kind === 'Pod') continue;
+      if (!running) throw new Error(`the cluster has no ${kind}/${metadata.name}`);
+      orphans.add(running.metadata.uid!);
     }
     await api.request('DELETE', path, { propagationPolicy: 'Background' });
   }

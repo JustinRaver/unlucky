@@ -77,6 +77,8 @@ export class Release {
         await this.#driver.completeDrain(node, this.#stepper.world.options.drainedNodes);
         changes++;
       }
+      // With its node the pods can be gone, too.
+      if (changes > 0) continue;
       for (const pod of pods) {
         const isChange = this.#open(pod, down).catch((error: unknown) => {
           if (isGone(pod, error)) return true;

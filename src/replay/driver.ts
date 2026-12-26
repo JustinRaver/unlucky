@@ -177,11 +177,7 @@ export class Driver {
     const waiting = pods.filter(
       ({ metadata }) => metadata.annotations?.[MARK.frozen] && (metadata.deletionGracePeriodSeconds ?? 0) > 1,
     );
-    await Promise.all(
-      waiting.map(({ metadata }) =>
-        api.request('DELETE', api.path('Pod', metadata.namespace!, metadata.name), { gracePeriodSeconds: 1 }),
-      ),
-    );
+    await Promise.all(waiting.map((pod) => api.deletePod(pod, 1)));
   }
 
   async #describeNode(name: string): Promise<string> {
@@ -263,10 +259,7 @@ export class Driver {
     const { pods } = await this.read();
     await api.request('DELETE', `/api/v1/nodes/${node}`);
     // The garbage collector of pods does the same, but only after a fixed wait of 40 seconds: pod_gc_controller.go
-    for (const { metadata } of podsOn(node, pods)) {
-      const path = api.path('Pod', metadata.namespace!, metadata.name);
-      await api.request('DELETE', path, { gracePeriodSeconds: 0 });
-    }
+    for (const pod of podsOn(node, pods)) await api.deletePod(pod, 0);
   }
 
   async pause(deployments: KubeObject[]): Promise<void> {
@@ -337,11 +330,7 @@ export class Driver {
   async bringBack(nodes: string[], pods: KubeObject[]): Promise<void> {
     const { api } = this.#cluster;
     const own = nodes.flatMap((node) => podsOn(node, pods));
-    for (const { metadata } of own.filter((pod) => pod.metadata.deletionTimestamp)) {
-      await api.request('DELETE', api.path('Pod', metadata.namespace!, metadata.name), {
-        gracePeriodSeconds: 0,
-      });
-    }
+    for (const pod of own.filter(({ metadata }) => metadata.deletionTimestamp)) await api.deletePod(pod, 0);
     await this.untilQuiet();
     for (const node of nodes.filter((node) => this.#silent.has(node))) {
       await this.#holdLease(node, null, 1);

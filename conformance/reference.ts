@@ -7,6 +7,8 @@ import { type Snapshot, snapshotOfModel } from '../src/replay/snapshot.ts';
 import type { ClusterEvent } from './generate.ts';
 import { oneByOne, withEarlyQuota, withOldAvailability } from './repeat.ts';
 
+const isReturn = ({ kind }: ClusterEvent) => kind === 'node-back';
+
 export function endpointLine(service: string, ready: number): string {
   return `Service/${service} has ${ready} ready endpoints`;
 }
@@ -21,6 +23,11 @@ export class Reference {
   readonly stepper: Stepper;
   /** The states that fit to everything seen so far. */
   possible: State[];
+  /**
+   * A machine comes back only when the scenario says so. Then all that are down do, but maybe one after the other, and
+   * the controllers go on in between.
+   */
+  #isReturning = false;
   readonly #maxStates: number;
   readonly #showsSizes: boolean;
 
@@ -52,8 +59,7 @@ export class Reference {
       stepper.current.copyFrom(state);
       let moves = 0;
       stepper.expand((step) => {
-        // A machine comes back only when the scenario says so.
-        if (isExternal(step) || step === Step.NodeBack) return;
+        if (isExternal(step) || (step === Step.NodeBack && !this.#isReturning)) return;
         moves++;
         arrive(this.#copy(stepper.next));
       });
@@ -98,7 +104,7 @@ export class Reference {
       stepper.current.copyFrom(state);
       let moves = 0;
       stepper.expand((step, subject) => {
-        if (isExternal(step) || step === Step.NodeBack) return;
+        if (isExternal(step) || (step === Step.NodeBack && !isReturn(event))) return;
         if (step === Step.SyncBudget && asleep.includes(subject)) return;
         moves++;
         arrive(state, this.#copy(stepper.next), asleep);
@@ -126,19 +132,19 @@ export class Reference {
   /** The settled states after an event when the pods that one step of a controller deletes go one after the other. */
   settleOneByOne(before: State[], event: ClusterEvent): Snapshot[] | null {
     const starts = this.#startsAfter(before, event).map(([, state]) => state);
-    return this.#snapshots(oneByOne(this.stepper.world, starts, this.#maxStates));
+    return this.#snapshots(oneByOne(this.stepper.world, starts, this.#maxStates, isReturn(event)));
   }
 
   /** The same when a quota has room for new pods before their controller notices that the old ones are gone. */
   settleWithEarlyQuota(before: State[], event: ClusterEvent): Snapshot[] | null {
     const starts = this.#startsAfter(before, event).map(([, state]) => state);
-    return this.#snapshots(withEarlyQuota(this.stepper.world, starts, this.#maxStates));
+    return this.#snapshots(withEarlyQuota(this.stepper.world, starts, this.#maxStates, isReturn(event)));
   }
 
   /** The same when a Deployment still counts pods as available that are not any more. */
   settleWithOldAvailability(before: State[], event: ClusterEvent): Snapshot[] | null {
     const starts = this.#startsAfter(before, event);
-    return this.#snapshots(withOldAvailability(this.stepper.world, starts, this.#maxStates));
+    return this.#snapshots(withOldAvailability(this.stepper.world, starts, this.#maxStates, isReturn(event)));
   }
 
   #startsAfter(before: State[], event: ClusterEvent): [before: State, after: State][] {
@@ -197,8 +203,10 @@ export class Reference {
   }
 
   apply(event: ClusterEvent): void {
+    this.#isReturning = false;
     if (event.kind === 'node-back') this.#completeDeletions(event.nodes);
     this.possible = this.possible.flatMap((state) => this.#after(state, event));
+    this.#isReturning = isReturn(event);
   }
 
   /**

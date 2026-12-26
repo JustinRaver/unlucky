@@ -26,7 +26,7 @@ Found 1 outage.
 
 A fix for Deployment/web:
   - HorizontalPodAutoscaler/web: minReplicas: 3
-  With it the same search finds no way (16,530 states).
+  With it the same search finds no way (20,218 states).
 
   Change these fields in your manifests, or save each part as FILE and run its
   command:
@@ -39,7 +39,7 @@ A fix for Deployment/web:
     spec:
       minReplicas: 3
 
-Searched 10,134 states in 0.2 s: up to 2 events from {rollout, drain,
+Searched 12,241 states in 0.2 s: up to 2 events from {rollout, drain,
 node-failure, zone-failure, crash, scale-down}; at most 1 failure; at most 1
 drain at the same time; 6 invented nodes in 3 zones with unlimited room.
 ```

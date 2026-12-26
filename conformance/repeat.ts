@@ -40,17 +40,18 @@ function copyOf(state: State): State {
   return copy;
 }
 
-/** Everything that happens by itself; returns the number of steps. A machine comes back only with an event. */
+/** Everything that happens by itself; returns the number of steps. A machine comes back only after such an event. */
 function expand(
   stepper: Stepper,
   state: State,
+  isReturning: boolean,
   visit: (step: Step, subject: number, detail: number) => void,
 ) {
   let steps = 0;
   stepper.filter = { events: false, controllersFirst: false, preferredNodes: false };
   stepper.current.copyFrom(state);
   stepper.expand((step, subject, detail) => {
-    if (isExternal(step) || step === Step.NodeBack) return;
+    if (isExternal(step) || (step === Step.NodeBack && !isReturning)) return;
     steps++;
     visit(step, subject, detail);
   });
@@ -62,7 +63,12 @@ function expand(
  * scheduler a stopping pod does not count in a topology spread, so the place that a new pod may take depends on how
  * many are stopping already. The memory holds the pods that still have to go.
  */
-export function oneByOne(world: World, starts: State[], maxStates: number): State[] | null {
+export function oneByOne(
+  world: World,
+  starts: State[],
+  maxStates: number,
+  isReturning = false,
+): State[] | null {
   const stepper = new Stepper(world);
   const { codec } = stepper;
   const sorted = (pods: number[]) => pods.toSorted((a, b) => a - b);
@@ -76,7 +82,7 @@ export function oneByOne(world: World, starts: State[], maxStates: number): Stat
         stepper.settle(next);
         arrive(next, leaving.toSpliced(leaving.indexOf(pod), 1));
       }
-      const steps = expand(stepper, state, (step, subject, detail) => {
+      const steps = expand(stepper, state, isReturning, (step, subject, detail) => {
         const victims = sorted(stepper.victims);
         if (leaving.length === 0) {
           arrive(stepper.next, []);
@@ -111,12 +117,17 @@ function holds(state: State, pods: number[]): boolean {
  * The quota controller has a cache of its own, so a quota can have room again before the controller of a stopped pod
  * notices that this pod is gone. A parallel StatefulSet then creates a pod with another ordinal.
  */
-export function withEarlyQuota(world: World, starts: State[], maxStates: number): State[] | null {
+export function withEarlyQuota(
+  world: World,
+  starts: State[],
+  maxStates: number,
+  isReturning = false,
+): State[] | null {
   const stepper = new EarlyQuota(world);
   return explore(
     starts.map((state) => [state, []]),
     maxStates,
-    (state, _, arrive) => expand(stepper, state, () => arrive(stepper.next, [])) === 0,
+    (state, _, arrive) => expand(stepper, state, isReturning, () => arrive(stepper.next, [])) === 0,
   );
 }
 
@@ -138,6 +149,7 @@ export function withOldAvailability(
   world: World,
   starts: [before: State, after: State][],
   maxStates: number,
+  isReturning = false,
 ): State[] | null {
   const stepper = new OldAvailability(world);
   const deployments = world.workloads.filter(({ spec }) => spec.kind === 'Deployment');
@@ -168,7 +180,7 @@ export function withOldAvailability(
       if (amount > 0) arrive(state, excess.with(kind, 0));
     });
     stepper.excess = excess;
-    const steps = expand(stepper, state, () => follow(state, excess, stepper.next, arrive));
+    const steps = expand(stepper, state, isReturning, () => follow(state, excess, stepper.next, arrive));
     return steps === 0 && excess.every((amount) => amount === 0);
   });
 }
