@@ -13,8 +13,11 @@ const FILES = {
 };
 const RUNNING = readFileSync(pathOf('test/readme/old.yaml'), 'utf8');
 
-/** Only the time is not the same in every run. */
-const withoutTime = (text: string) => text.replace(/in\s+(less than )?[\d.]+\s+s:/, 'in … s:');
+/** Only the time is not the same in every run, and with it the places where the lines of its paragraph end. */
+const withoutTime = (text: string) =>
+  text.replace(/^Searched [^]*?\.$/m, (paragraph) =>
+    paragraph.replaceAll('\n', ' ').replace(/ in (less than )?[\d.]+ s:/, ' in … s:'),
+  );
 
 const examples = [...readFileSync(pathOf('README.md'), 'utf8').matchAll(/^```\n\$ (.+)\n([^]*?)^```$/gm)];
 
