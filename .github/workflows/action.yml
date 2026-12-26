@@ -1,0 +1,36 @@
+name: Action
+# The action as others use it: the published version with the file from the release.
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  published:
+    name: the published action
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Manifests that are fine
+        uses: JustinRaver/unlucky@v1
+        with:
+          paths: scenarios/01-budget-blocks-drain/fixed.yaml
+          args: --allow drain,rollout
+      - name: Manifests that block a drain
+        id: broken
+        continue-on-error: true
+        uses: JustinRaver/unlucky@v1
+        with:
+          paths: scenarios/01-budget-blocks-drain/broken.yaml
+          args: --allow drain,rollout
+      - name: A change that cannot be rolled out
+        id: change
+        continue-on-error: true
+        uses: JustinRaver/unlucky@v1
+        with:
+          paths: test/readme/shop.yaml
+          before: test/readme/old.yaml
+          args: --nodes 4 --zones 2 --budget 0
+      - name: Both of them have to fail
+        run: test "${{ steps.broken.outcome }} ${{ steps.change.outcome }}" = "failure failure"

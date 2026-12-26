@@ -27,3 +27,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Let the major version of the action point here
         run: git push --force origin "HEAD:refs/tags/${GITHUB_REF_NAME%%.*}"
+
+  action:
+    needs: release
+    uses: ./.github/workflows/action.yml
+    permissions:
+      contents: read
